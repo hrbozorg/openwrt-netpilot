@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-23
 **Repository:** `https://github.com/hrbozorg/openwrt-netpilot`
-**Branch:** `radius`
-**Tested Commit SHA:** `5d0fff4` (initial live campaign) + follow-up `netpilot/Makefile` SDK fix & test-race fixes on `radius`
+**Branch:** `main` (recorded prior to clean repository re-initialization)
+**Tested Scope:** NetPilot `v2.0.0` baseline (initial live campaign + `netpilot/Makefile` SDK fix & test-race fixes)
 **Product Code Changes Required:** `netpilot/Makefile` fixed for real OpenWrt `25.12.6` SDK static multi-binary packaging (`CGO_ENABLED=0`, explicit `Build/Compile` and `Build/InstallDev`, LF endings, Client-First description); 4 test-only `-race`/cleanup fixes in `cli_test.go`, `client_test.go`, `features_test.go`, `p1_test.go`. Zero runtime Go logic bugs found.
 
 > All credentials, shared secrets, and APK signing keys used in this lab were ephemeral and test-only; secret values are redacted below. Tests ran strictly inside an isolated virtual lab with no links to external/office networks or production infrastructure.
@@ -55,7 +55,7 @@
 
 ## 4. Package Deployment Results (`apk-tools 3.0.5`)
 
-Built from commit `5d0fff4` via `scripts/build_packages.py` + `alpine:edge` Docker `apk mkpkg` with an ephemeral EC P-256 signing key (removed after test):
+Built via `scripts/build_packages.py` + `alpine:edge` Docker `apk mkpkg` with an ephemeral EC P-256 signing key (removed after test):
 
 | Scenario | Status | Evidence |
 | :--- | :--- | :--- |

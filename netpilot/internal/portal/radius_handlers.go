@@ -192,12 +192,25 @@ func (s *Server) sendRadiusAccountingWithCause(statusType, username, sessionID, 
 		s.recordEvent("error", "radius", fmt.Sprintf("Accounting outbox enqueue failed (%s sid=%s): %v", statusType, sessionID, err))
 		return
 	}
+	s.flushOutboxAsync(ob)
+}
+
+func (s *Server) flushOutboxAsync(ob *radius.AccountingOutbox) {
+	if ob == nil {
+		return
+	}
+	s.outboxWG.Add(1)
 	go func() {
-		_, _, err := ob.ProcessDue(s.radiusClientConfig(), 16)
-		if err != nil {
+		defer s.outboxWG.Done()
+		if _, _, err := ob.ProcessDue(s.radiusClientConfig(), 16); err != nil {
 			log.Printf("netpilot radius outbox: flush error: %v", err)
 		}
 	}()
+}
+
+// WaitAccounting waits for any background accounting outbox flush goroutines to finish.
+func (s *Server) WaitAccounting() {
+	s.outboxWG.Wait()
 }
 
 // EmitAccountingOnOff sends RFC 2866 Accounting-On (startup) or Accounting-Off (shutdown)
@@ -321,13 +334,7 @@ func (s *Server) reconcilePendingStops() {
 		enqueuedAny = true
 	}
 	if enqueuedAny {
-		if ob := s.ensureOutbox(); ob != nil {
-			go func() {
-				if _, _, err := ob.ProcessDue(s.radiusClientConfig(), 16); err != nil {
-					log.Printf("netpilot radius outbox: flush error: %v", err)
-				}
-			}()
-		}
+		s.flushOutboxAsync(s.ensureOutbox())
 	}
 }
 
