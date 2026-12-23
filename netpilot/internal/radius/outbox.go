@@ -1,0 +1,656 @@
+package radius
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"netpilot/internal/db"
+)
+
+const (
+	outboxFileName         = "accounting-outbox.json"
+	outboxStateFileName    = "accounting-state.json"
+	outboxLockFileName     = ".accounting-outbox.lock"
+	DefaultOutboxMaxEvents = 512
+	outboxBaseBackoff      = 2 * time.Second
+	outboxMaxBackoff       = 5 * time.Minute
+)
+
+// AccountingEvent represents a single durable RFC 2866 Accounting-Request record.
+type AccountingEvent struct {
+	ID             string `json:"id"`
+	SessionID      string `json:"session_id"`
+	Seq            uint64 `json:"seq"`
+	StatusType     string `json:"status_type"` // Start, Interim-Update, Stop, Accounting-On, Accounting-Off
+	Username       string `json:"username,omitempty"`
+	IP             string `json:"ip,omitempty"`
+	MAC            string `json:"mac,omitempty"`
+	NASID          string `json:"nas_id,omitempty"`
+	NASIP          string `json:"nas_ip,omitempty"`
+	BytesIn        int64  `json:"bytes_in,omitempty"`  // client download (NAS Acct-Output-Octets/Gigawords)
+	BytesOut       int64  `json:"bytes_out,omitempty"` // client upload   (NAS Acct-Input-Octets/Gigawords)
+	SessionTimeSec int    `json:"session_time_sec,omitempty"`
+	TermCause      uint32 `json:"term_cause,omitempty"`
+	EventTime      int64  `json:"event_time"`
+	CreatedAt      string `json:"created_at"`
+	Attempts       int    `json:"attempts"`
+	NextRetryAt    string `json:"next_retry_at,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
+}
+
+// AccountingState persists cumulative outbox diagnostics & per-session sequence counters.
+type AccountingState struct {
+	Version        int               `json:"version"`
+	LastSentAt     string            `json:"last_sent_at,omitempty"`
+	LastAckAt      string            `json:"last_ack_at,omitempty"`
+	LastOnAt       string            `json:"last_on_at,omitempty"`
+	LastOffAt      string            `json:"last_off_at,omitempty"`
+	LastError      string            `json:"last_error,omitempty"`
+	TotalEnqueued  uint64            `json:"total_enqueued"`
+	TotalAcked     uint64            `json:"total_acked"`
+	TotalRetries   uint64            `json:"total_retries"`
+	OverflowCount  uint64            `json:"overflow_count"`
+	CorruptBackups uint64            `json:"corrupt_backups,omitempty"`
+	NextSeqBySess  map[string]uint64 `json:"next_seq_by_session,omitempty"`
+}
+
+// OutboxStatus summarizes the live persistent Accounting Outbox for CLI and API diagnostics.
+type OutboxStatus struct {
+	Dir             string `json:"dir"`
+	PendingCount    int    `json:"pending_count"`
+	MaxEvents       int    `json:"max_events"`
+	OldestCreatedAt string `json:"oldest_created_at,omitempty"`
+	NextRetryAt     string `json:"next_retry_at,omitempty"`
+	LastSentAt      string `json:"last_sent_at,omitempty"`
+	LastAckAt       string `json:"last_ack_at,omitempty"`
+	LastOnAt        string `json:"last_on_at,omitempty"`
+	LastOffAt       string `json:"last_off_at,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	TotalEnqueued   uint64 `json:"total_enqueued"`
+	TotalAcked      uint64 `json:"total_acked"`
+	TotalRetries    uint64 `json:"total_retries"`
+	OverflowCount   uint64 `json:"overflow_count"`
+	CorruptBackups  uint64 `json:"corrupt_backups,omitempty"`
+}
+
+type deliveryOutcome struct {
+	ev    AccountingEvent
+	err   error
+	now   time.Time
+	retry bool
+}
+
+// AccountingOutbox is a lightweight, dependency-free, persistent at-least-once accounting queue.
+//
+// Concurrency model:
+//   - mu protects only fast in-memory state and short disk critical sections; network I/O NEVER runs under mu.
+//   - procMu serializes ProcessDue workers so only one worker delivers from an instance at a time.
+//   - Every mutating disk operation runs under db.WithDirLock and reloads the latest on-disk snapshot first,
+//     preventing separate processes (e.g. daemon and CLI) from clobbering each other's queued events.
+type AccountingOutbox struct {
+	mu        sync.Mutex
+	procMu    sync.Mutex
+	dir       string
+	maxEvents int
+	sendFn    func(cfg ClientConfig, ev AccountingEvent) error
+	events    []AccountingEvent
+	state     AccountingState
+	nowFn     func() time.Time
+}
+
+// NewAccountingOutbox opens (or recovers) the persistent Accounting Outbox inside dir.
+func NewAccountingOutbox(dir string, maxEvents int) (*AccountingOutbox, error) {
+	if strings.TrimSpace(dir) == "" {
+		dir = "/etc/netpilot/data"
+	}
+	if maxEvents <= 0 {
+		maxEvents = DefaultOutboxMaxEvents
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("create outbox dir %s: %w", dir, err)
+	}
+	ob := &AccountingOutbox{
+		dir:       dir,
+		maxEvents: maxEvents,
+		sendFn:    SendAccountingEvent,
+		nowFn:     func() time.Time { return time.Now().UTC() },
+		state: AccountingState{
+			Version:       1,
+			NextSeqBySess: map[string]uint64{},
+		},
+	}
+	if err := ob.load(); err != nil {
+		return nil, err
+	}
+	return ob, nil
+}
+
+// SetSendFunc overrides the UDP sender (used by hermetic unit tests).
+func (o *AccountingOutbox) SetSendFunc(fn func(cfg ClientConfig, ev AccountingEvent) error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if fn == nil {
+		o.sendFn = SendAccountingEvent
+	} else {
+		o.sendFn = fn
+	}
+}
+
+func (o *AccountingOutbox) now() time.Time {
+	o.mu.Lock()
+	fn := o.nowFn
+	o.mu.Unlock()
+	return fn()
+}
+
+func (o *AccountingOutbox) load() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return db.WithDirLock(o.dir, outboxLockFileName, func() error {
+		return o.loadLocked()
+	})
+}
+
+func (o *AccountingOutbox) loadLocked() error {
+	var state AccountingState
+	statePath := filepath.Join(o.dir, outboxStateFileName)
+	sb, err := os.ReadFile(statePath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read %s: %w", outboxStateFileName, err)
+		}
+		state = AccountingState{Version: 1, NextSeqBySess: map[string]uint64{}}
+	} else if len(strings.TrimSpace(string(sb))) > 0 {
+		if jErr := json.Unmarshal(sb, &state); jErr != nil {
+			backupPath, pErr := o.preserveCorruptLocked(statePath, jErr)
+			if pErr != nil {
+				return fmt.Errorf("preserve corrupt %s: %w (original: %v)", outboxStateFileName, pErr, jErr)
+			}
+			state = AccountingState{
+				Version:        1,
+				NextSeqBySess:  map[string]uint64{},
+				CorruptBackups: 1,
+				LastError:      fmt.Sprintf("corrupt %s preserved at %s: %v", outboxStateFileName, filepath.Base(backupPath), jErr),
+			}
+			if sErr := o.saveJSONLocked(outboxStateFileName, state, 0600); sErr != nil {
+				return sErr
+			}
+		}
+	}
+	if state.NextSeqBySess == nil {
+		state.NextSeqBySess = map[string]uint64{}
+	}
+	if state.Version == 0 {
+		state.Version = 1
+	}
+
+	var events []AccountingEvent
+	evPath := filepath.Join(o.dir, outboxFileName)
+	eb, err := os.ReadFile(evPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read %s: %w", outboxFileName, err)
+		}
+		events = nil
+	} else if len(strings.TrimSpace(string(eb))) > 0 {
+		if jErr := json.Unmarshal(eb, &events); jErr != nil {
+			backupPath, pErr := o.preserveCorruptLocked(evPath, jErr)
+			if pErr != nil {
+				return fmt.Errorf("preserve corrupt %s: %w (original: %v)", outboxFileName, pErr, jErr)
+			}
+			state.CorruptBackups++
+			state.LastError = fmt.Sprintf("corrupt %s preserved at %s: %v", outboxFileName, filepath.Base(backupPath), jErr)
+			if sErr := o.saveJSONLocked(outboxStateFileName, state, 0600); sErr != nil {
+				return sErr
+			}
+			events = nil
+		}
+	}
+
+	o.state = state
+	o.events = events
+	return nil
+}
+
+// preserveCorruptLocked moves path to a collision-free backup filename (<path>.corrupt.<unix>.<n>).
+// Returns an error if no backup could be created so callers NEVER discard/overwrite corrupt data.
+func (o *AccountingOutbox) preserveCorruptLocked(path string, cause error) (string, error) {
+	ts := o.nowFn().Unix()
+	for seq := 0; seq < 1000; seq++ {
+		candidate := fmt.Sprintf("%s.corrupt.%d", path, ts)
+		if seq > 0 {
+			candidate = fmt.Sprintf("%s.corrupt.%d.%d", path, ts, seq)
+		}
+		if _, stErr := os.Stat(candidate); stErr == nil {
+			continue
+		} else if !errors.Is(stErr, os.ErrNotExist) {
+			return "", stErr
+		}
+		if err := os.Rename(path, candidate); err != nil {
+			log.Printf("netpilot radius outbox: corrupt file %s (%v); backup rename failed: %v", path, cause, err)
+			return "", err
+		}
+		log.Printf("netpilot radius outbox: corrupt file %s (%v) preserved at %s", path, cause, candidate)
+		return candidate, nil
+	}
+	return "", fmt.Errorf("could not allocate unique backup name for corrupt file %s", path)
+}
+
+func (o *AccountingOutbox) saveJSONLocked(name string, src any, perm os.FileMode) error {
+	data, err := json.MarshalIndent(src, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(o.dir, "."+name+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(o.dir, name)); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func cloneState(src AccountingState) AccountingState {
+	dst := src
+	dst.NextSeqBySess = make(map[string]uint64, len(src.NextSeqBySess))
+	for k, v := range src.NextSeqBySess {
+		dst.NextSeqBySess[k] = v
+	}
+	return dst
+}
+
+func newEventID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func outboxBackoff(attempts int) time.Duration {
+	if attempts <= 1 {
+		return outboxBaseBackoff
+	}
+	d := outboxBaseBackoff
+	for i := 1; i < attempts; i++ {
+		d *= 2
+		if d >= outboxMaxBackoff {
+			return outboxMaxBackoff
+		}
+	}
+	return d
+}
+
+// Enqueue atomically persists an accounting event BEFORE network transmission.
+// It reloads disk state under the directory lock so multiple independent processes/instances
+// sharing dir never lose each other's events. Duplicate event IDs are treated idempotently.
+func (o *AccountingOutbox) Enqueue(ev AccountingEvent) (AccountingEvent, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := o.nowFn()
+	if ev.ID == "" {
+		ev.ID = newEventID()
+	}
+	if ev.EventTime <= 0 {
+		ev.EventTime = now.Unix()
+	}
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = now.Format(time.RFC3339)
+	}
+	if ev.StatusType != "Accounting-On" && ev.StatusType != "Accounting-Off" && strings.TrimSpace(ev.SessionID) == "" {
+		return AccountingEvent{}, fmt.Errorf("missing Acct-Session-Id for %s event", ev.StatusType)
+	}
+
+	var saved AccountingEvent
+	err := db.WithDirLock(o.dir, outboxLockFileName, func() error {
+		if err := o.loadLocked(); err != nil {
+			return err
+		}
+
+		// Idempotency: if an event with the exact same stable ID is already queued, return it cleanly.
+		for _, cur := range o.events {
+			if cur.ID == ev.ID {
+				saved = cur
+				return nil
+			}
+		}
+
+		nextEvents := append([]AccountingEvent(nil), o.events...)
+		nextState := cloneState(o.state)
+
+		// Coalesce duplicate pending Interim-Update for the same session (keep latest counters).
+		if ev.StatusType == "Interim-Update" {
+			for i := len(nextEvents) - 1; i >= 0; i-- {
+				if nextEvents[i].SessionID == ev.SessionID && nextEvents[i].StatusType == "Interim-Update" {
+					ev.Seq = nextEvents[i].Seq
+					ev.Attempts = 0
+					ev.NextRetryAt = ""
+					ev.LastError = ""
+					nextEvents[i] = ev
+					nextState.TotalEnqueued++
+					if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
+						return err
+					}
+					if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
+						return err
+					}
+					o.events = nextEvents
+					o.state = nextState
+					saved = ev
+					return nil
+				}
+			}
+		}
+
+		if len(nextEvents) >= o.maxEvents {
+			// Last resort before rejecting: coalesce any other duplicate pending Interim-Update across sessions.
+			coalesced := false
+			seenInterim := map[string]int{}
+			for i := 0; i < len(nextEvents); i++ {
+				if nextEvents[i].StatusType != "Interim-Update" {
+					continue
+				}
+				if prevIdx, ok := seenInterim[nextEvents[i].SessionID]; ok {
+					nextEvents = append(nextEvents[:prevIdx], nextEvents[prevIdx+1:]...)
+					coalesced = true
+					break
+				}
+				seenInterim[nextEvents[i].SessionID] = i
+			}
+			if !coalesced {
+				nextState.OverflowCount++
+				msg := fmt.Sprintf("accounting outbox full (%d/%d); refusing to silently drop %s for session=%s",
+					len(nextEvents), o.maxEvents, ev.StatusType, ev.SessionID)
+				nextState.LastError = msg
+				if sErr := o.saveJSONLocked(outboxStateFileName, nextState, 0600); sErr == nil {
+					o.state = nextState
+				}
+				log.Printf("netpilot radius outbox: ERROR %s", msg)
+				return fmt.Errorf("%s", msg)
+			}
+		}
+
+		seqKey := ev.SessionID
+		if seqKey == "" {
+			seqKey = "_nas_"
+		}
+		nextState.NextSeqBySess[seqKey]++
+		ev.Seq = nextState.NextSeqBySess[seqKey]
+		nextEvents = append(nextEvents, ev)
+		nextState.TotalEnqueued++
+
+		if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
+			return err
+		}
+		if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
+			return err
+		}
+		o.events = nextEvents
+		o.state = nextState
+		saved = ev
+		return nil
+	})
+	return saved, err
+}
+
+// ProcessDue attempts to deliver due events while enforcing strict per-session FIFO ordering.
+// Network I/O executes WITHOUT holding o.mu or the directory lock, so Enqueue and Status remain
+// responsive during timeouts. Results are reconciled against freshly reloaded disk state by exact event ID
+// so concurrent Enqueue calls or newer Interim-Updates are never lost or clobbered.
+func (o *AccountingOutbox) ProcessDue(cfg ClientConfig, maxBatch int) (delivered, failed int, err error) {
+	o.procMu.Lock()
+	defer o.procMu.Unlock()
+	if maxBatch <= 0 {
+		maxBatch = 32
+	}
+
+	failedSess := map[string]bool{}
+	remaining := maxBatch
+	for remaining > 0 {
+		// Phase 1: snapshot due events under short mu + dir lock (FIFO: at most the oldest due event per session).
+		var batch []AccountingEvent
+		var sendFn func(ClientConfig, AccountingEvent) error
+		now := o.now()
+
+		o.mu.Lock()
+		sendFn = o.sendFn
+		loadErr := db.WithDirLock(o.dir, outboxLockFileName, func() error {
+			if lErr := o.loadLocked(); lErr != nil {
+				return lErr
+			}
+			seenSess := map[string]bool{}
+			for _, ev := range o.events {
+				if len(batch) >= remaining {
+					break
+				}
+				key := ev.SessionID
+				if key == "" {
+					key = "_nas_"
+				}
+				if seenSess[key] || failedSess[key] {
+					continue
+				}
+				// Head-of-line FIFO blocking per session.
+				if ev.NextRetryAt != "" {
+					if nr, pErr := time.Parse(time.RFC3339, ev.NextRetryAt); pErr == nil && now.Before(nr) {
+						seenSess[key] = true
+						continue
+					}
+				}
+				seenSess[key] = true
+				batch = append(batch, ev)
+			}
+			return nil
+		})
+		o.mu.Unlock()
+
+		if loadErr != nil {
+			return delivered, failed, loadErr
+		}
+		if len(batch) == 0 {
+			return delivered, failed, nil
+		}
+
+		// Phase 2: perform network I/O WITHOUT holding mu or the filesystem lock.
+		outcomes := make([]deliveryOutcome, 0, len(batch))
+		for _, ev := range batch {
+			sendTime := o.now()
+			sendErr := sendFn(cfg, ev)
+			outcomes = append(outcomes, deliveryOutcome{
+				ev:    ev,
+				err:   sendErr,
+				now:   sendTime,
+				retry: ev.Attempts >= 1,
+			})
+		}
+
+		// Phase 3: reload latest disk state and reconcile ONLY the exact acknowledged/failed event IDs.
+		passDelivered := 0
+		o.mu.Lock()
+		persistErr := db.WithDirLock(o.dir, outboxLockFileName, func() error {
+			if lErr := o.loadLocked(); lErr != nil {
+				return lErr
+			}
+			nextEvents := append([]AccountingEvent(nil), o.events...)
+			nextState := cloneState(o.state)
+			changed := false
+
+			for _, oc := range outcomes {
+				idx := -1
+				for i := range nextEvents {
+					if nextEvents[i].ID == oc.ev.ID {
+						idx = i
+						break
+					}
+				}
+				if oc.retry {
+					nextState.TotalRetries++
+				}
+				nextState.LastSentAt = oc.now.Format(time.RFC3339)
+
+				if oc.err == nil {
+					delivered++
+					passDelivered++
+					nextState.TotalAcked++
+					nextState.LastAckAt = oc.now.Format(time.RFC3339)
+					nextState.LastError = ""
+					changed = true
+					switch oc.ev.StatusType {
+					case "Accounting-On":
+						nextState.LastOnAt = oc.now.Format(time.RFC3339)
+					case "Accounting-Off":
+						nextState.LastOffAt = oc.now.Format(time.RFC3339)
+					}
+					// Remove ONLY if the exact event ID is still present (never delete a newer coalesced Interim-Update!).
+					if idx >= 0 {
+						nextEvents = append(nextEvents[:idx], nextEvents[idx+1:]...)
+						if oc.ev.StatusType == "Stop" {
+							key := oc.ev.SessionID
+							if key == "" {
+								key = "_nas_"
+							}
+							hasMore := false
+							for _, rem := range nextEvents {
+								rk := rem.SessionID
+								if rk == "" {
+									rk = "_nas_"
+								}
+								if rk == key {
+									hasMore = true
+									break
+								}
+							}
+							if !hasMore {
+								delete(nextState.NextSeqBySess, key)
+							}
+						}
+					}
+					continue
+				}
+
+				failed++
+				key := oc.ev.SessionID
+				if key == "" {
+					key = "_nas_"
+				}
+				failedSess[key] = true
+				changed = true
+				backoff := outboxBackoff(oc.ev.Attempts + 1)
+				nextState.LastError = fmt.Sprintf("%s (%s): %v", oc.ev.StatusType, oc.ev.SessionID, oc.err)
+				if idx >= 0 {
+					nextEvents[idx].Attempts++
+					nextEvents[idx].LastError = oc.err.Error()
+					nextEvents[idx].NextRetryAt = oc.now.Add(backoff).Format(time.RFC3339)
+					log.Printf("netpilot radius outbox: retry scheduled in %s for %s session=%s (attempt=%d): %v",
+						backoff, oc.ev.StatusType, oc.ev.SessionID, nextEvents[idx].Attempts, oc.err)
+				}
+			}
+
+			if !changed {
+				return nil
+			}
+			if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
+				return err
+			}
+			if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
+				return err
+			}
+			o.events = nextEvents
+			o.state = nextState
+			return nil
+		})
+		o.mu.Unlock()
+
+		if persistErr != nil {
+			return delivered, failed, persistErr
+		}
+		remaining -= len(batch)
+		if passDelivered == 0 {
+			break
+		}
+	}
+	return delivered, failed, nil
+}
+
+// EnqueueAndSend durably enqueues ev first, then immediately tries to deliver due events.
+// If UDP delivery fails, the event stays persisted in the outbox for retry.
+func (o *AccountingOutbox) EnqueueAndSend(cfg ClientConfig, ev AccountingEvent) error {
+	if _, err := o.Enqueue(ev); err != nil {
+		return err
+	}
+	_, _, err := o.ProcessDue(cfg, 32)
+	return err
+}
+
+// Status returns a snapshot of outbox health for API and CLI diagnostics.
+// Never blocks on network I/O.
+func (o *AccountingOutbox) Status() OutboxStatus {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	st := OutboxStatus{
+		Dir:            o.dir,
+		PendingCount:   len(o.events),
+		MaxEvents:      o.maxEvents,
+		LastSentAt:     o.state.LastSentAt,
+		LastAckAt:      o.state.LastAckAt,
+		LastOnAt:       o.state.LastOnAt,
+		LastOffAt:      o.state.LastOffAt,
+		LastError:      o.state.LastError,
+		TotalEnqueued:  o.state.TotalEnqueued,
+		TotalAcked:     o.state.TotalAcked,
+		TotalRetries:   o.state.TotalRetries,
+		OverflowCount:  o.state.OverflowCount,
+		CorruptBackups: o.state.CorruptBackups,
+	}
+	if len(o.events) > 0 {
+		st.OldestCreatedAt = o.events[0].CreatedAt
+		var earliest time.Time
+		for _, ev := range o.events {
+			if ev.NextRetryAt == "" {
+				st.NextRetryAt = "immediate"
+				break
+			}
+			if t, err := time.Parse(time.RFC3339, ev.NextRetryAt); err == nil {
+				if earliest.IsZero() || t.Before(earliest) {
+					earliest = t
+				}
+			}
+		}
+		if st.NextRetryAt == "" && !earliest.IsZero() {
+			st.NextRetryAt = earliest.Format(time.RFC3339)
+		}
+	}
+	return st
+}

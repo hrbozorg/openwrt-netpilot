@@ -1,0 +1,280 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/netpilot
+ACTIVE_FILE=/var/run/netpilot.active
+IFUP_STAMP=/var/run/netpilot.ifup_ts
+EXTRA_COMMANDS="cleanup"
+EXTRA_HELP="	cleanup	Remove all NetPilot firewall, PBR, tc, and DHCP Option 114 rules"
+
+append_iface() {
+	local val="$1"
+	if [ -n "$IFACES" ]; then
+		IFACES="$IFACES,$val"
+	else
+		IFACES="$val"
+	fi
+}
+
+load_ifaces() {
+	IFACES=""
+	config_load netpilot
+	config_list_foreach main iface append_iface
+	[ -n "$IFACES" ] || IFACES="br-lan"
+}
+
+resolve_logical_ifaces() {
+	local ifaces_csv="$1"
+	local old_ifs dev found name
+	old_ifs="$IFS"
+	IFS=','
+	for dev in $ifaces_csv; do
+		[ -n "$dev" ] || continue
+		found=""
+		if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+			found="$(ubus call network.interface dump 2>/dev/null | jsonfilter -e "@.interface[@.device=\"$dev\" || @.l3_device=\"$dev\"].interface" 2>/dev/null || true)"
+		fi
+		if [ -z "$found" ] && command -v uci >/dev/null 2>&1; then
+			found="$(uci -q show network 2>/dev/null | awk -F'[.=]' -v d="$dev" '/\.(device|ifname)=/ {sec=$2; val=$0; sub(/^[^=]*=/,"",val); gsub(/[\047"]/,"",val); if (val==d) print sec}')"
+		fi
+		for name in $found; do
+			case "$name" in
+				""|loopback|wan|wan6) continue ;;
+				*) echo "$name" ;;
+			esac
+		done
+	done | sort -u
+}
+
+restart_lan_ifaces() {
+	local ifaces_csv="$1"
+	local delay="${2:-1}"
+	local now last names n
+	[ "${NP_NO_IFUP:-0}" = "1" ] && return 0
+	[ "${NP_IS_BOOT:-0}" = "1" ] && return 0
+	command -v ifup >/dev/null 2>&1 || return 0
+
+	now="$(date +%s 2>/dev/null || echo 0)"
+	if [ -f "$IFUP_STAMP" ] && [ "$now" -gt 0 ] 2>/dev/null; then
+		last="$(cat "$IFUP_STAMP" 2>/dev/null || echo 0)"
+		if [ "$((now - last))" -ge 0 ] && [ "$((now - last))" -lt 4 ] 2>/dev/null; then
+			return 0
+		fi
+	fi
+
+	names="$(resolve_logical_ifaces "$ifaces_csv")"
+	[ -n "$names" ] || return 0
+	echo "$now" > "$IFUP_STAMP" 2>/dev/null || true
+
+	(
+		sleep "$delay"
+		for n in $names; do
+			logger -t netpilot "restarting logical interface '$n' to refresh client network/DNS state" >/dev/null 2>&1 || true
+			/sbin/ifup "$n" >/dev/null 2>&1 || ifup "$n" >/dev/null 2>&1 || true
+		done
+	) </dev/null >/dev/null 2>&1 &
+}
+
+delete_nft_commented() {
+	local tbl="$1"
+	local chain="$2"
+	local needle="$3"
+	local handle
+	for handle in $(nft -a list chain inet "$tbl" "$chain" 2>/dev/null | grep "$needle" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p'); do
+		nft delete rule inet "$tbl" "$chain" handle "$handle" >/dev/null 2>&1 || true
+	done
+}
+
+cleanup_network_sh() {
+	local ifaces_csv="$1"
+	local old_ifs ifc tbl ch mark tid kept changed opt
+
+	# 1. Remove NetPilot hooks in foreign nftables tables (fw4, passwall, passwall2)
+	if command -v nft >/dev/null 2>&1; then
+		delete_nft_commented fw4 forward '"np_pbr_fwd"'
+		for tbl in passwall passwall2; do
+			for ch in $(nft list table inet "$tbl" 2>/dev/null | awk '/^[[:space:]]*chain /{c=$2} /"np_pbr_bypass_pw"/{if (c != "") print c}' | sort -u); do
+				delete_nft_commented "$tbl" "$ch" '"np_pbr_bypass_pw"'
+			done
+		done
+		# 2. Delete NetPilot's own table (portal_nat, portal_fwd, blocked, accounting, up_limit, pbr_*)
+		nft delete table inet netpilot >/dev/null 2>&1 || true
+	fi
+
+	# 3. Remove NetPilot-owned ip rules (0x4e500000/0xffff0000) and flush their routing tables
+	if command -v ip >/dev/null 2>&1; then
+		ip rule show 2>/dev/null | awk '/fwmark 0x4e50[0-9a-fA-F]{4}/ {
+			m=""; t="";
+			for (i=1; i<=NF; i++) {
+				if ($i == "fwmark" && i+1 <= NF) m=$(i+1);
+				if ($i == "lookup" && i+1 <= NF) t=$(i+1);
+			}
+			if (m != "" && t != "") print m, t;
+		}' | while read -r mark tid; do
+			[ -n "$mark" ] && [ -n "$tid" ] || continue
+			ip rule del fwmark "$mark" table "$tid" >/dev/null 2>&1 || true
+			ip route flush table "$tid" >/dev/null 2>&1 || true
+		done
+	fi
+
+	# 4. Remove NetPilot-owned tc qdiscs on configured LAN/WLAN interfaces
+	if command -v tc >/dev/null 2>&1; then
+		old_ifs="$IFS"
+		IFS=','
+		for ifc in $ifaces_csv; do
+			[ -n "$ifc" ] || continue
+			if tc class show dev "$ifc" 2>/dev/null | grep -q 'htb 1:999'; then
+				tc qdisc del dev "$ifc" root >/dev/null 2>&1 || true
+			fi
+			if tc filter show dev "$ifc" parent ffff: 2>/dev/null | grep -qi 'pref 10 ' && \
+			   tc filter show dev "$ifc" parent ffff: 2>/dev/null | grep -qi '01bd'; then
+				tc qdisc del dev "$ifc" ingress >/dev/null 2>&1 || true
+			fi
+		done
+		IFS="$old_ifs"
+	fi
+
+	# 5. Remove NetPilot RFC 8910 DHCP Option 114 (/captive-api) if present
+	if command -v uci >/dev/null 2>&1; then
+		kept=""
+		changed=0
+		for opt in $(uci -q get dhcp.lan.dhcp_option 2>/dev/null); do
+			opt="${opt#\'}"
+			opt="${opt%\'}"
+			case "$opt" in
+				114,*/captive-api*)
+					changed=1
+					;;
+				"")
+					;;
+				*)
+					kept="$kept $opt"
+					;;
+			esac
+		done
+		if [ "$changed" -eq 1 ]; then
+			uci -q delete dhcp.lan.dhcp_option >/dev/null 2>&1 || true
+			for opt in $kept; do
+				uci add_list "dhcp.lan.dhcp_option=$opt" >/dev/null 2>&1 || true
+			done
+			uci commit dhcp >/dev/null 2>&1 || true
+			[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
+cleanup_network() {
+	local ifaces_csv="$1"
+	[ -n "$ifaces_csv" ] || { load_ifaces; ifaces_csv="$IFACES"; }
+	if [ -x "$PROG" ]; then
+		"$PROG" -cleanup -iface "$ifaces_csv" >/dev/null 2>&1 || true
+	fi
+	cleanup_network_sh "$ifaces_csv"
+}
+
+cleanup() {
+	load_ifaces
+	cleanup_network "$IFACES"
+}
+
+start_service() {
+	local enabled listen tls_listen db_path cert_dir theme_dir radius_secret mode default_outgoing default_kill_switch
+	IFACES=""
+
+	config_load netpilot
+	config_get_bool enabled main enabled 0
+	config_list_foreach main iface append_iface
+	[ -n "$IFACES" ] || IFACES="br-lan"
+	if [ "$enabled" -ne 1 ]; then
+		cleanup_network "$IFACES"
+		return 0
+	fi
+
+	config_get mode main mode "quota_only"
+	config_get listen main listen ":8085"
+	config_get tls_listen main tls_listen ":8443"
+	config_get db_path main db_path "/etc/netpilot/netpilot.db"
+	config_get cert_dir main cert_dir "/etc/netpilot/certs"
+	config_get theme_dir main theme_dir "/etc/netpilot/theme"
+	config_get radius_secret main radius_secret ""
+	config_get default_outgoing main default_outgoing ""
+	config_get_bool default_kill_switch main default_kill_switch 0
+
+	mkdir -p /etc/netpilot "$cert_dir" "$theme_dir"
+	: > "$ACTIVE_FILE"
+
+	procd_open_instance
+	procd_set_param command "$PROG" \
+		-listen "$listen" \
+		-tls-listen "$tls_listen" \
+		-db "$db_path" \
+		-cert-dir "$cert_dir" \
+		-theme-dir "$theme_dir" \
+		-iface "$IFACES" \
+		-secret "$radius_secret" \
+		-mode "$mode" \
+		-outgoing "$default_outgoing"
+	[ "$default_kill_switch" -eq 1 ] && procd_append_param command -kill-switch
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	restart_lan_ifaces "$IFACES" 2
+}
+
+is_netpilot_active() {
+	[ -f "$ACTIVE_FILE" ] && return 0
+	if command -v nft >/dev/null 2>&1 && nft list table inet netpilot >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v ubus >/dev/null 2>&1; then
+		if ubus call service list '{"name":"netpilot"}' 2>/dev/null | grep -q '"running": true'; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
+stop_service() {
+	local was_active=0
+	is_netpilot_active && was_active=1
+	rm -f "$ACTIVE_FILE"
+	load_ifaces
+	cleanup_network "$IFACES"
+	if [ "$was_active" -eq 1 ]; then
+		restart_lan_ifaces "$IFACES" 1
+	fi
+}
+
+boot() {
+	NP_IS_BOOT=1
+	start
+	NP_IS_BOOT=0
+}
+
+restart() {
+	reload_service
+}
+
+reload_service() {
+	local was_active=0
+	is_netpilot_active && was_active=1
+	NP_NO_IFUP=1
+	stop
+	NP_NO_IFUP=0
+	start
+	if [ "$was_active" -eq 1 ]; then
+		load_ifaces
+		if [ "$(uci -q get netpilot.main.enabled)" != "1" ]; then
+			restart_lan_ifaces "$IFACES" 1
+		fi
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "netpilot"
+}

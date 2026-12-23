@@ -1,0 +1,13 @@
+{
+	"admin/network/netpilot": {
+		"title": "NetPilot",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "netpilot/app"
+		},
+		"depends": {
+			"acl": [ "luci-app-netpilot" ]
+		}
+	}
+}

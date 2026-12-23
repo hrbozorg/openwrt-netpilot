@@ -1,0 +1,198 @@
+name: Release NetPilot
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24'
+          cache-dependency-path: netpilot/go.sum
+      - name: Check LuCI JS syntax
+        run: node -c netpilot/files/www/luci-static/resources/view/netpilot/app.js
+      - name: Go vet & unit tests
+        working-directory: netpilot
+        run: |
+          go vet ./...
+          go test -count=1 -v ./...
+
+  build-packages:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24'
+          cache-dependency-path: netpilot/go.sum
+      - name: Compute version
+        id: ver
+        run: |
+          RAW="${GITHUB_REF_NAME:-v2.0.0}"
+          VER="${RAW#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+      - name: Build .tar.gz and .ipk packages for all architectures
+        run: |
+          python3 scripts/build_packages.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --release 1 \
+            --arch all \
+            --format all \
+            --out dist \
+            --skip-tests
+      - name: Build & sign OpenWrt 25+ .apk packages and packages.adb (apk-tools v3)
+        env:
+          APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist sf-feed/releases sf-feed/snapshots
+          KEY_MOUNT=""
+          if [ -n "${APK_SIGN_KEY}" ]; then
+            umask 077
+            printf '%s\n' "${APK_SIGN_KEY}" > /tmp/apk_sign.pem
+            KEY_MOUNT="-v /tmp/apk_sign.pem:/tmp/apk_sign.pem:ro -e APK_SIGN_KEY_PATH=/tmp/apk_sign.pem"
+          fi
+          # shellcheck disable=SC2086
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e VERSION="${VERSION}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            ${KEY_MOUNT} \
+            alpine:edge sh -eu -c '
+              apk add --no-cache apk-tools openssl python3
+              python3 scripts/build_packages.py \
+                --version "${VERSION}" \
+                --release 1 \
+                --arch all \
+                --format apk \
+                --out dist \
+                --skip-tests \
+                --skip-compile
+              python3 scripts/build_feed.py --only apk --version "${VERSION}" --dist dist --out sf-feed
+              chown -R "${HOST_UID}:${HOST_GID}" dist sf-feed
+            '
+      - name: Cleanup temporary APK signing key
+        if: always()
+        run: rm -f /tmp/apk_sign.pem
+      - name: Build & sign OpenWrt 21–24 opkg feeds (Packages, Packages.gz, Packages.sig)
+        env:
+          OPKG_SIGN_KEY: ${{ secrets.OPKG_SIGN_KEY }}
+          OPKG_PUB_KEY: ${{ secrets.OPKG_PUB_KEY }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          OPKG_KEY_ARG=""
+          OPKG_PUB_ARG=""
+          if [ -n "${OPKG_SIGN_KEY}" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq cmake build-essential git pkg-config libjson-c-dev
+            git clone --depth=1 https://github.com/openwrt/libubox.git /tmp/libubox
+            git clone --depth=1 https://github.com/openwrt/usign.git /tmp/usign
+            cmake -S /tmp/libubox -B /tmp/libubox-build -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/usr/local
+            cmake --build /tmp/libubox-build -j"$(nproc)"
+            sudo cmake --install /tmp/libubox-build
+            cmake -S /tmp/usign -B /tmp/usign-build -DCMAKE_INSTALL_PREFIX=/usr/local
+            cmake --build /tmp/usign-build -j"$(nproc)"
+            sudo cmake --install /tmp/usign-build
+            sudo ldconfig
+            umask 077
+            printf '%s\n' "${OPKG_SIGN_KEY}" > /tmp/opkg_sign.key
+            OPKG_KEY_ARG="--opkg-key /tmp/opkg_sign.key"
+          fi
+          if [ -n "${OPKG_PUB_KEY}" ]; then
+            printf '%s\n' "${OPKG_PUB_KEY}" > /tmp/netpilot.pub
+            OPKG_PUB_ARG="--opkg-pub /tmp/netpilot.pub"
+          elif [ -f keys/netpilot.pub ]; then
+            OPKG_PUB_ARG="--opkg-pub keys/netpilot.pub"
+          fi
+          # shellcheck disable=SC2086
+          python3 scripts/build_feed.py --only opkg --version "${VERSION}" --dist dist --out sf-feed ${OPKG_KEY_ARG} ${OPKG_PUB_ARG}
+      - name: Cleanup temporary OPKG signing key
+        if: always()
+        run: rm -f /tmp/opkg_sign.key /tmp/netpilot.pub
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum netpilot-*.tar.gz netpilot_*.ipk netpilot-radius-bridge_*.ipk netpilot-*.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-packages
+          path: |
+            dist/netpilot-*.tar.gz
+            dist/netpilot_*.ipk
+            dist/netpilot-radius-bridge_*.ipk
+            dist/netpilot-*.apk
+            dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-feeds
+          path: sf-feed/
+
+  publish-github:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-packages
+          path: artifacts
+      - uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          generate_release_notes: true
+          files: |
+            artifacts/netpilot-*.tar.gz
+            artifacts/netpilot_*.ipk
+            artifacts/netpilot-radius-bridge_*.ipk
+            artifacts/netpilot-*.apk
+            artifacts/SHA256SUMS.txt
+
+  publish-sourceforge:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: build-packages
+    runs-on: ubuntu-latest
+    env:
+      SF_USER: ${{ secrets.SF_USER }}
+      SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+      SF_PROJECT: ${{ secrets.SF_PROJECT || 'netpilot' }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-feeds
+          path: sf-feed
+      - name: Deploy opkg & apk feeds to SourceForge FRS
+        run: |
+          if [ -z "${SF_USER}" ] || [ -z "${SF_SSH_KEY}" ]; then
+            echo "::warning::SF_USER or SF_SSH_KEY secret is not configured; skipping SourceForge FRS deployment."
+            exit 0
+          fi
+          mkdir -p \
+            sf-feed/releases/faillogs-21.02 \
+            sf-feed/releases/faillogs-22.03 \
+            sf-feed/releases/faillogs-23.05 \
+            sf-feed/releases/faillogs-24.10 \
+            sf-feed/releases/faillogs-25.12
+          rm -f sf-feed/releases/netpilot.pub sf-feed/releases/netpilot.pem
+          mkdir -p ~/.ssh
+          umask 077
+          printf '%s\n' "${SF_SSH_KEY}" > ~/.ssh/sf_deploy_key
+          rsync -rvzc --delete \
+            -e "ssh -i ~/.ssh/sf_deploy_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+            sf-feed/ \
+            "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/"
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/sf_deploy_key

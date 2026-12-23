@@ -1,0 +1,28 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.bak
+
+# Go & Build Artifacts
+*.exe
+*.test
+*.out
+netpilot/netpilot
+resources/netpilot-linux-*
+release/
+dist/
+
+# SQLite & Runtime State
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Local Scratch / Archived Lab Files
+.trush/
+.agents/
+scripts/__pycache__/
+/resources/
+dev-log.md

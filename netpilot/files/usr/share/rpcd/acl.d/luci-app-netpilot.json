@@ -1,0 +1,20 @@
+{
+	"luci-app-netpilot": {
+		"description": "Grant access to NetPilot LuCI application",
+		"read": {
+			"uci": [ "netpilot", "network", "firewall", "dhcp" ],
+			"ubus": {
+				"network.device": [ "status" ],
+				"network.interface": [ "dump" ],
+				"rc": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "netpilot" ],
+			"ubus": {
+				"rc": [ "init" ],
+				"uci": [ "set", "commit" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Check for leaked personal paths & secrets
+        run: |
+          MATCHES="$(git grep -n -E '([A-Za-z]:\\(Users|Program Files)|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|VBoxManage|08:00:27:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})' -- ':!AGENTS.md' ':!.github/workflows/ci.yml' ':!netpilot/files/www/luci-static/resources/view/netpilot/app.js' ':!netpilot/internal/devices/*' 2>/dev/null | grep -v '/home/frs/project/' || true)"
+          if [ -n "$MATCHES" ]; then
+            echo "::error::Potential personal path, private host identifier, or secret found in tracked files:"
+            echo "$MATCHES"
+            exit 1
+          fi
+
+      - name: Verify zero external Go dependencies
+        working-directory: netpilot
+        run: |
+          MODS="$(go list -m all)"
+          echo "$MODS"
+          test "$MODS" = "netpilot"
+
+      - name: Check LuCI JS syntax
+        run: node -c netpilot/files/www/luci-static/resources/view/netpilot/app.js
+
+      - name: Check Python scripts & shell syntax
+        run: |
+          python3 -m py_compile scripts/build_packages.py scripts/build_feed.py
+          sh -n scripts/install.sh
+
+      - name: Go vet & unit tests
+        working-directory: netpilot
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build static Core & Bridge binaries (CGO_ENABLED=0)
+        working-directory: netpilot
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          OUT="${RUNNER_TEMP}/np-ci-build"
+          mkdir -p "$OUT"
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$OUT/netpilot-amd64" ./cmd/netpilot
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$OUT/bridge-amd64" ./cmd/netpilot-radius-bridge
+          GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$OUT/netpilot-arm64" ./cmd/netpilot
+          GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$OUT/bridge-arm64" ./cmd/netpilot-radius-bridge
+          GOOS=linux GOARCH=mips GOMIPS=softfloat go build -ldflags="-s -w" -o "$OUT/netpilot-mips" ./cmd/netpilot
+          GOOS=linux GOARCH=mips GOMIPS=softfloat go build -ldflags="-s -w" -o "$OUT/bridge-mips" ./cmd/netpilot-radius-bridge
+          ls -lh "$OUT"
