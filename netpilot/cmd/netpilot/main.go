@@ -32,7 +32,7 @@ func main() {
 	tlsListen := flag.String("tls-listen", cfg.TLSListen, "HTTPS listen address (used when cert exists)")
 	certDir := flag.String("cert-dir", cfg.CertDir, "Directory for SSL certificates")
 	themeDir := flag.String("theme-dir", cfg.ThemeDir, "Directory for custom captive portal theme")
-	dbPath := flag.String("db", cfg.DBPath, "SQLite database path")
+	dbPath := flag.String("db", cfg.DBPath, "JSON store directory path (legacy .db paths are mapped automatically)")
 	iface := flag.String("iface", strings.Join(cfg.Ifaces, ","), "Comma-separated LAN/WLAN interfaces")
 	secret := flag.String("secret", cfg.RadiusSecret, "FreeRADIUS shared secret")
 	mode := flag.String("mode", cfg.Mode, "Operating mode: quota_only, captive_portal, hybrid")
@@ -55,7 +55,7 @@ func main() {
 	}
 	defer store.Close()
 
-	// Sync UCI guest & global defaults into SQLite on startup (preserving active global period window)
+	// Sync UCI guest & global defaults into the JSON store on startup (preserving active global period window)
 	_ = store.UpdateGuestConfig(&cfg.Guest)
 	if curG, err := store.GetGlobalConfig(); err == nil && curG.Period == cfg.Global.Period && curG.PeriodResetAt != "" {
 		cfg.Global.PeriodResetAt = curG.PeriodResetAt
