@@ -483,13 +483,7 @@ func (s *Server) disconnectSessionWithCauseErr(sess *db.Session, clearCookie boo
 		if err := s.Store.SetSessionPendingStop(sess.ID, nil); err != nil {
 			log.Printf("netpilot radius acct: clear PendingStop sid=%s failed (idempotent retry safe): %v", sess.EffectiveAcctSessionID(), err)
 		}
-		if ob := s.ensureOutbox(); ob != nil {
-			go func() {
-				if _, _, err := ob.ProcessDue(s.radiusClientConfig(), 16); err != nil {
-					log.Printf("netpilot radius outbox: flush error: %v", err)
-				}
-			}()
-		}
+		s.flushOutboxAsync(s.ensureOutbox())
 	}
 	return nil
 }
