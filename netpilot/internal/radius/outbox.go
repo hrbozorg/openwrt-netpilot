@@ -169,6 +169,20 @@ type EventDeliveryResult struct {
 
 // NewAccountingOutbox opens (or recovers) the persistent Accounting Outbox inside dir.
 func NewAccountingOutbox(dir string, maxEvents int) (*AccountingOutbox, error) {
+	return NewAccountingOutboxContext(context.Background(), dir, maxEvents)
+}
+
+// NewAccountingOutboxContext opens (or recovers) the persistent Accounting Outbox inside dir
+// bounded by ctx across in-process mutex wait, directory lock acquisition, and cross-process
+// flock polling. Note: synchronous POSIX fsync() / directory fsync() syscalls cannot be
+// forcibly interrupted by Go context cancellation once entered.
+func NewAccountingOutboxContext(ctx context.Context, dir string, maxEvents int) (*AccountingOutbox, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("outbox init canceled before start: %w", err)
+	}
 	if strings.TrimSpace(dir) == "" {
 		dir = "/etc/netpilot/data"
 	}
@@ -188,7 +202,7 @@ func NewAccountingOutbox(dir string, maxEvents int) (*AccountingOutbox, error) {
 			NextSeqBySess: map[string]uint64{},
 		},
 	}
-	if err := ob.load(); err != nil {
+	if err := ob.loadContext(ctx); err != nil {
 		return nil, err
 	}
 	return ob, nil
@@ -215,9 +229,21 @@ func (o *AccountingOutbox) now() time.Time {
 }
 
 func (o *AccountingOutbox) load() error {
-	o.mu.Lock()
+	return o.loadContext(context.Background())
+}
+
+func (o *AccountingOutbox) loadContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lockMutexContext(ctx, &o.mu); err != nil {
+		return err
+	}
 	defer o.mu.Unlock()
-	return db.WithDirLock(o.dir, outboxLockFileName, func() error {
+	return db.WithDirLockContext(ctx, o.dir, outboxLockFileName, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return o.loadLocked()
 	})
 }
@@ -285,8 +311,14 @@ func (o *AccountingOutbox) writeQuarantineLocked(reason, backupFile string) erro
 	return nil
 }
 
-func (o *AccountingOutbox) readQuarantineStatus() (bool, string) {
-	qPath := filepath.Join(o.dir, outboxQuarantineFileName)
+// CheckQuarantine inspects dir for a persistent accounting-txn.quarantine.json marker
+// independently of whether an AccountingOutbox instance can be initialized.
+// Returns (true, reason) whenever the marker exists or is unreadable.
+func CheckQuarantine(dir string) (bool, string) {
+	if strings.TrimSpace(dir) == "" {
+		dir = "/etc/netpilot/data"
+	}
+	qPath := filepath.Join(dir, outboxQuarantineFileName)
 	b, err := os.ReadFile(qPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -302,6 +334,10 @@ func (o *AccountingOutbox) readQuarantineStatus() (bool, string) {
 		return true, fmt.Sprintf("%s (backup=%s)", q.Reason, q.BackupFile)
 	}
 	return true, q.Reason
+}
+
+func (o *AccountingOutbox) readQuarantineStatus() (bool, string) {
+	return CheckQuarantine(o.dir)
 }
 
 func (o *AccountingOutbox) loadLocked() error {
@@ -325,16 +361,23 @@ func (o *AccountingOutbox) loadLocked() error {
 		}
 		var txn outboxTxn
 		if jErr := json.Unmarshal(tb, &txn); jErr != nil {
+			// Invariant: NEVER rename or remove the canonical invalid journal before a durable
+			// quarantine marker has been written, file-fsynced, renamed, and directory-fsynced.
+			reason := fmt.Sprintf("corrupt %s: %v", outboxTxnFileName, jErr)
+			if qErr := o.writeQuarantineLocked(reason, outboxTxnFileName); qErr != nil {
+				return fmt.Errorf("%s and failed to durably commit quarantine marker (canonical %s kept in place): %w", reason, outboxTxnFileName, qErr)
+			}
 			backupPath, pErr := o.preserveCorruptLocked(txnPath, jErr)
 			if pErr != nil {
-				return fmt.Errorf("corrupt %s and failed to preserve backup: %w (original: %v)", outboxTxnFileName, pErr, jErr)
+				return fmt.Errorf("%s quarantined (marker durable), but failed to preserve evidence copy from %s: %w", reason, outboxTxnFileName, pErr)
 			}
-			_ = o.syncDirLocked("preserve_corrupt")
-			reason := fmt.Sprintf("corrupt %s: %v", outboxTxnFileName, jErr)
-			if qErr := o.writeQuarantineLocked(reason, filepath.Base(backupPath)); qErr != nil {
-				return fmt.Errorf("%s preserved at %s, but failed to write quarantine marker: %w", reason, filepath.Base(backupPath), qErr)
+			if dErr := o.syncDirLocked("preserve_corrupt"); dErr != nil {
+				return fmt.Errorf("%s quarantined (marker durable) and moved to %s, but directory fsync failed: %w", reason, filepath.Base(backupPath), dErr)
 			}
-			return fmt.Errorf("corrupt %s preserved at %s and quarantined; refusing to fall back to stale outbox files: %v",
+			// Best-effort atomic update of BackupFile to reference the preserved .corrupt.* evidence.
+			// The quarantine marker is already durable, so an update failure never weakens fail-closed state.
+			_ = o.writeQuarantineLocked(reason, filepath.Base(backupPath))
+			return fmt.Errorf("corrupt %s quarantined and preserved at %s; refusing to fall back to stale outbox files: %v",
 				outboxTxnFileName, filepath.Base(backupPath), jErr)
 		}
 		if vErr := validateOutboxTxn(txn); vErr != nil {

@@ -948,16 +948,37 @@ func CleanupAll(ifaces []string) error {
 	return CleanupAllContext(ctx, ifaces)
 }
 
+// CleanupOptions specifies which utilities are required to prove NetPilot-owned state absent.
+type CleanupOptions struct {
+	RequireTC  bool
+	RequireNFT bool
+}
+
 // CleanupAllContext runs tc/nft/iptables cleanup under one shared Context deadline,
 // checking ctx before each subprocess and returning all joined errors.
+// When interfaces are supplied, missing `tc` is reported as incomplete cleanup;
+// missing `nft` is reported as incomplete because `inet netpilot` may remain.
+// Legacy `iptables` is optional and cleaned only when installed.
 func CleanupAllContext(ctx context.Context, ifaces []string) error {
+	return CleanupAllContextOpts(ctx, ifaces, CleanupOptions{
+		RequireTC:  len(ifaces) > 0,
+		RequireNFT: true,
+	})
+}
+
+// CleanupAllContextOpts runs tc/nft/iptables cleanup under ctx with explicit required-utility flags.
+func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	InvalidateCache()
 
 	var errs []error
-	if _, err := exec.LookPath("tc"); err == nil {
+	if _, err := exec.LookPath("tc"); err != nil {
+		if opts.RequireTC && len(ifaces) > 0 {
+			errs = append(errs, fmt.Errorf("tc binary unavailable while NetPilot qdiscs/filters may remain: %w", err))
+		}
+	} else {
 		for _, ifc := range ifaces {
 			ifc = strings.TrimSpace(ifc)
 			if ifc == "" {
@@ -990,7 +1011,11 @@ func CleanupAllContext(ctx context.Context, ifaces []string) error {
 
 	if err := ctx.Err(); err != nil {
 		errs = append(errs, fmt.Errorf("nft cleanup canceled: %w", err))
-	} else if _, err := exec.LookPath("nft"); err == nil {
+	} else if _, err := exec.LookPath("nft"); err != nil {
+		if opts.RequireNFT {
+			errs = append(errs, fmt.Errorf("nft binary unavailable while inet netpilot table may remain: %w", err))
+		}
+	} else {
 		if out, err := runCleanupCmdCtx(ctx, "nft", "delete", "table", "inet", "netpilot"); err != nil {
 			low := strings.ToLower(string(out) + err.Error())
 			if !strings.Contains(low, "no such file") && !strings.Contains(low, "does not exist") {

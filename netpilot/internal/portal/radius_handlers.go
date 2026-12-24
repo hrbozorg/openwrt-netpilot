@@ -44,7 +44,23 @@ func (s *Server) radiusClientConfig() radius.ClientConfig {
 }
 
 func (s *Server) ensureOutbox() *radius.AccountingOutbox {
-	s.mu.Lock()
+	return s.ensureOutboxContext(context.Background())
+}
+
+// ensureOutboxContext acquires Server.mu and initializes the persistent Accounting Outbox
+// strictly within ctx (no detached goroutines, no post-deadline init work).
+// Note: synchronous POSIX fsync() syscalls inside Outbox recovery remain non-cancellable once entered.
+func (s *Server) ensureOutboxContext(ctx context.Context) *radius.AccountingOutbox {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lockRWMutexWriteContext(ctx, &s.mu); err != nil {
+		msg := fmt.Sprintf("outbox init lock canceled: %v", err)
+		s.outboxLifeMu.Lock()
+		s.outboxInitErr = msg
+		s.outboxLifeMu.Unlock()
+		return nil
+	}
 	defer s.mu.Unlock()
 	if s.Outbox != nil {
 		s.outboxLifeMu.Lock()
@@ -52,14 +68,21 @@ func (s *Server) ensureOutbox() *radius.AccountingOutbox {
 		s.outboxLifeMu.Unlock()
 		return s.Outbox
 	}
+	if err := ctx.Err(); err != nil {
+		msg := fmt.Sprintf("outbox init canceled before open: %v", err)
+		s.outboxLifeMu.Lock()
+		s.outboxInitErr = msg
+		s.outboxLifeMu.Unlock()
+		return nil
+	}
 	dir := ""
 	if s.Store != nil {
 		dir = s.Store.Dir()
 	}
-	ob, err := radius.NewAccountingOutbox(dir, radius.DefaultOutboxMaxEvents)
+	ob, err := radius.NewAccountingOutboxContext(ctx, dir, radius.DefaultOutboxMaxEvents)
 	if err != nil {
-		msg := fmt.Sprintf("init error (%s): %v", dir, err)
-		log.Printf("netpilot radius outbox: %s", msg)
+		msg := fmt.Sprintf("init error: %v", err)
+		log.Printf("netpilot radius outbox: init error (%s): %v", dir, err)
 		s.outboxLifeMu.Lock()
 		s.outboxInitErr = msg
 		s.outboxLifeMu.Unlock()
@@ -549,7 +572,13 @@ func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, time
 	defer cancel()
 
 	cfg := s.radiusClientConfig()
-	ob := s.ensureOutbox()
+	ob := s.ensureOutboxContext(ctx)
+	if err := ctx.Err(); err != nil {
+		detail := fmt.Sprintf("%s aborted before NAS-IP resolution (shared deadline expired during outbox init): %v", statusType, err)
+		s.recordEvent("error", "radius", detail)
+		log.Printf("netpilot radius acct: ERROR %s", detail)
+		return AccountingOffReport{Status: AcctOffPersistFailed, Detail: detail, Err: err}
+	}
 	var nasIP string
 	if ip4, ipErr := radius.ResolveNASIPv4StrictContext(ctx, cfg.EffectiveAcctServer(), cfg.AcctPort, cfg.NASIP); ipErr == nil {
 		nasIP = ip4.String()
@@ -1003,6 +1032,22 @@ func (s *Server) handleRadiusOutbox(w http.ResponseWriter, r *http.Request) {
 	dropped := s.deferredAcctDropped()
 	initErr := s.lastOutboxError()
 	if ob == nil {
+		dir := ""
+		if s.Store != nil {
+			dir = s.Store.Dir()
+		}
+		if qActive, qReason := radius.CheckQuarantine(dir); qActive {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"available":         false,
+				"quarantined":       true,
+				"quarantine_reason": qReason,
+				"error":             "accounting outbox quarantined",
+				"last_error":        qReason,
+				"deferred_count":    deferred,
+				"deferred_dropped":  dropped,
+			})
+			return
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"available":        false,
 			"error":            "accounting outbox unavailable",

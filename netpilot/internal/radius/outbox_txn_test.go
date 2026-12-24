@@ -634,3 +634,190 @@ func TestOutboxAlreadyOpenEnqueueFailsClosedAfterQuarantine(t *testing.T) {
 		t.Fatalf("stale outbox file altered under quarantine: err=%v", err)
 	}
 }
+
+func TestOutboxQuarantineCommitOrderingFaultInjection(t *testing.T) {
+	seedCorrupt := func(t *testing.T, dir string) string {
+		t.Helper()
+		ob, err := NewAccountingOutbox(dir, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ob.Enqueue(AccountingEvent{ID: "stale-1", SessionID: "s1", StatusType: "Start", EventTime: 1}); err != nil {
+			t.Fatal(err)
+		}
+		origRaw, err := os.ReadFile(filepath.Join(dir, outboxFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, outboxTxnFileName), []byte("{corrupt-txn"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return string(origRaw)
+	}
+
+	assertNoStaleFallback := func(t *testing.T, dir, origOutbox string) {
+		t.Helper()
+		after, err := os.ReadFile(filepath.Join(dir, outboxFileName))
+		if err != nil || string(after) != origOutbox {
+			t.Fatalf("stale outbox altered during quarantine failure: err=%v", err)
+		}
+		if _, err := NewAccountingOutbox(dir, 16); err == nil {
+			t.Fatal("reopen MUST fail closed after quarantine fault; stale fallback detected")
+		}
+		ob := &AccountingOutbox{dir: dir, maxEvents: 16, sendFn: SendAccountingEvent, nowFn: func() time.Time { return time.Now().UTC() }}
+		for i := 0; i < 2; i++ {
+			if _, stage, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "x", SessionID: "sx", StatusType: "Start", EventTime: 9}); err == nil || stage != CommitStageNone {
+				t.Fatalf("EnqueueContext #%d MUST fail closed, got stage=%s err=%v", i+1, stage, err)
+			}
+		}
+	}
+
+	markerFailures := []struct {
+		name      string
+		failStage string
+		failName  string
+	}{
+		{"quarantine_tmp_write_fails", "write", outboxQuarantineFileName},
+		{"quarantine_rename_fails", "rename", outboxQuarantineFileName},
+		{"quarantine_dirsync_fails", "dirsync", "quarantine"},
+	}
+	for _, tc := range markerFailures {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			origOutbox := seedCorrupt(t, dir)
+			ob := &AccountingOutbox{
+				dir:       dir,
+				maxEvents: 16,
+				sendFn:    SendAccountingEvent,
+				nowFn:     func() time.Time { return time.Now().UTC() },
+				saveHookFn: func(stage, name string) error {
+					if stage == tc.failStage && name == tc.failName {
+						return errors.New("injected " + stage + " failure on " + name)
+					}
+					return nil
+				},
+			}
+			if err := ob.load(); err == nil {
+				t.Fatalf("expected load() error on %s", tc.name)
+			}
+			// Canonical invalid journal MUST remain in place when marker commit fails.
+			if _, err := os.Stat(filepath.Join(dir, outboxTxnFileName)); err != nil {
+				t.Fatalf("canonical %s MUST remain in place when %s fails: %v", outboxTxnFileName, tc.name, err)
+			}
+			// No .corrupt.* evidence rename may have happened before marker commit succeeded.
+			if matches, _ := filepath.Glob(filepath.Join(dir, outboxTxnFileName+".corrupt.*")); len(matches) != 0 {
+				t.Fatalf("must NOT rename corrupt journal before durable marker commit, got %v", matches)
+			}
+			assertNoStaleFallback(t, dir, origOutbox)
+		})
+	}
+
+	t.Run("marker_committed_then_evidence_rename_fails", func(t *testing.T) {
+		dir := t.TempDir()
+		origOutbox := seedCorrupt(t, dir)
+		ob := &AccountingOutbox{
+			dir:       dir,
+			maxEvents: 16,
+			sendFn:    SendAccountingEvent,
+			nowFn:     func() time.Time { return time.Now().UTC() },
+			saveHookFn: func(stage, name string) error {
+				if stage == "dirsync" && name == "preserve_corrupt" {
+					return errors.New("injected post-rename dirsync failure")
+				}
+				return nil
+			},
+		}
+		if err := ob.load(); err == nil {
+			t.Fatal("expected load() error when preserve_corrupt dirsync fails")
+		}
+		// Marker MUST already be durable on disk.
+		if q, _ := CheckQuarantine(dir); !q {
+			t.Fatal("expected durable quarantine marker present")
+		}
+		assertNoStaleFallback(t, dir, origOutbox)
+	})
+
+	t.Run("marker_committed_and_evidence_renamed_successfully", func(t *testing.T) {
+		dir := t.TempDir()
+		origOutbox := seedCorrupt(t, dir)
+		if _, err := NewAccountingOutbox(dir, 16); err == nil {
+			t.Fatal("expected NewAccountingOutbox fail closed")
+		}
+		if q, reason := CheckQuarantine(dir); !q || !strings.Contains(reason, ".corrupt.") {
+			t.Fatalf("expected quarantine active referencing .corrupt.* backup, got q=%v reason=%q", q, reason)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(dir, outboxTxnFileName+".corrupt.*")); len(matches) != 1 {
+			t.Fatalf("expected 1 preserved .corrupt.* file, got %v", matches)
+		}
+		assertNoStaleFallback(t, dir, origOutbox)
+	})
+}
+
+func TestNewAccountingOutboxContextHonorsDeadlinesAndQuarantine(t *testing.T) {
+	t.Run("in_process_dir_lock_held", func(t *testing.T) {
+		dir := t.TempDir()
+		locked := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		go func() {
+			_ = db.WithDirLock(dir, outboxLockFileName, func() error {
+				close(locked)
+				<-release
+				return nil
+			})
+		}()
+		<-locked
+
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if _, err := NewAccountingOutboxContext(ctx, dir, 16); err == nil {
+			t.Fatal("expected deadline error while dir lock held")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("NewAccountingOutboxContext exceeded deadline: %s", elapsed)
+		}
+	})
+
+	t.Run("cross_process_flock_held", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("cross-process flock is Unix-only")
+		}
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("flock CLI not available")
+		}
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, outboxLockFileName)
+		holdCtx, cancelHold := context.WithCancel(context.Background())
+		defer cancelHold()
+		cmd := exec.CommandContext(holdCtx, "flock", "-x", lockPath, "sleep", "5")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { cancelHold(); _ = cmd.Wait() }()
+		time.Sleep(80 * time.Millisecond)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if _, err := NewAccountingOutboxContext(ctx, dir, 16); err == nil {
+			t.Fatal("expected deadline error while cross-process flock held")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("NewAccountingOutboxContext exceeded cross-process flock deadline: %s", elapsed)
+		}
+	})
+
+	t.Run("retry_after_quarantine_remains_fail_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, outboxTxnFileName), []byte("{bad"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewAccountingOutboxContext(context.Background(), dir, 16); err == nil {
+			t.Fatal("expected first open fail closed")
+		}
+		if _, err := NewAccountingOutboxContext(context.Background(), dir, 16); err == nil {
+			t.Fatal("expected retry open to remain fail closed")
+		}
+	})
+}

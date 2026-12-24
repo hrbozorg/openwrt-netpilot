@@ -730,10 +730,20 @@ func SyncDHCPCaptiveOption114(portalAPIURL string, enabled bool) error {
 
 // SyncDHCPCaptiveOption114Context runs DHCP Option 114 synchronization under a shared Context deadline.
 func SyncDHCPCaptiveOption114Context(ctx context.Context, portalAPIURL string, enabled bool) error {
+	return SyncDHCPCaptiveOption114ContextRequired(ctx, portalAPIURL, enabled, false)
+}
+
+// SyncDHCPCaptiveOption114ContextRequired runs DHCP Option 114 synchronization under ctx.
+// When required is true (e.g. during OpenWrt cleanup), missing `uci` is reported as an error
+// instead of silently claiming cleanup succeeded.
+func SyncDHCPCaptiveOption114ContextRequired(ctx context.Context, portalAPIURL string, enabled bool, required bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if _, err := exec.LookPath("uci"); err != nil {
+		if required {
+			return fmt.Errorf("uci binary unavailable while DHCP Option 114 cleanup is required: %w", err)
+		}
 		return nil
 	}
 	runCmd := func(name string, args ...string) ([]byte, error) {

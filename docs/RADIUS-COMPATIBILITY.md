@@ -72,7 +72,42 @@ This document accurately tracks NetPilot's RADIUS, accounting, dynamic authoriza
 | `sync-files`, `sql-init`, `sync` (direct) | **Disabled by design** | Return non-zero with clear explanation pointing to preview-first `wizard` (or read-only stdout `export -format sql`). No background SQL watch loop exists (`boundary_test.go`). |
 | `export` (stdout only: `sql`/`csv`/`authorize`), `import` (`csv` → local store), `pull` (read-only SQL `SELECT` → local store), `reconcile` (read-only stale `radacct` report) | **Implemented, unit-tested** | `export` rejects `-out` so it cannot overwrite RADIUS files or symlink targets; default SQL export emits no `DELETE`. `reconcile` never runs `UPDATE radacct`; pass `-print-sql` to print manual SQL for the RADIUS server admin (`boundary_test.go`, `bridge_test.go`). |
 
-### 5. Known OpenWrt 25.12 FreeRADIUS SQL Quirks
+### 5. Operator Recovery Procedure (Outbox Quarantine & PBR Recovery)
+
+NetPilot intentionally refuses automatic self-healing when durability metadata is corrupt or ambiguous so it never overwrites the only valid accounting records or leaves pre-existing router sysctls unrecoverable.
+
+#### A. Accounting Outbox Quarantine (`accounting-txn.quarantine.json` & `.corrupt.*`)
+
+1. **Why the daemon refuses to resume:** Whenever `accounting-txn.json` is empty, truncated, invalid JSON, unsupported version, or counter-inconsistent, NetPilot writes and directory-fsyncs `accounting-txn.quarantine.json` *before* renaming the corrupt journal to `accounting-txn.json.corrupt.<unix>[.<seq>]`. This prevents subsequent restarts from silently falling back to stale `accounting-outbox.json` / `accounting-state.json`. While quarantined, `GET /api/radius/outbox` returns HTTP `503` (`quarantined: true`) and `GET /api/backup` returns HTTP `409 Conflict`.
+2. **Stop the daemon and back up all evidence first:**
+   ```sh
+   /etc/init.d/netpilot stop
+   cp -a /etc/netpilot/data /root/netpilot-data-backup-$(date +%s)
+   ```
+   Back up `accounting-txn.quarantine.json`, `accounting-txn.json` (if still present), all `accounting-txn.json.corrupt.*` files, `accounting-outbox.json`, and `accounting-state.json`.
+3. **Inspect the preserved journal and quarantine marker:**
+   - Read `accounting-txn.quarantine.json` to see the exact failure reason and preserved `backup_file`.
+   - Compare the `generation` and `state.total_enqueued` / `state.total_acked` values in `accounting-state.json` against the preserved journal (if readable).
+   - If the journal is valid JSON from a higher generation (e.g. only rejected for an unrelated issue), prefer recovering that higher generation's `events` and `state`.
+   - If the journal is truncated or unreadable, check your RADIUS server's `radacct` records for the affected window so you can decide whether any `Start` / `Stop` / `Interim-Update` events are missing before trusting the older `accounting-outbox.json` / `accounting-state.json`.
+4. **Restore a validated snapshot:**
+   - Ensure `accounting-outbox.json` is a valid JSON array of `AccountingEvent` objects and `accounting-state.json` has `version: 1`, `total_enqueued >= total_acked + len(events)`, and matching `next_seq_by_session` values.
+   - Move the inspected `accounting-txn.json` / `.corrupt.*` evidence into your backup directory (do not delete until verified).
+   - **Do NOT blindly delete `accounting-txn.quarantine.json` to bypass an error.** Only remove `accounting-txn.quarantine.json` after you have validated the restored snapshot files.
+5. **Restart and verify health:**
+   ```sh
+   /etc/init.d/netpilot start
+   netpilot radius outbox
+   ```
+   Confirm `available: true`, no `quarantined` flag, expected `pending_count` / `total_acked`, and normal accounting delivery to your RADIUS server.
+
+#### B. PBR Recovery Record (`pbr-recovery.json`)
+
+- NetPilot persists `rules_active` and pre-NetPilot `orig_rp_filter` values atomically in `<data_dir>/pbr-recovery.json` (default `/etc/netpilot/data/pbr-recovery.json`, mode `0600`) **before** changing kernel `rp_filter` sysctls or creating PBR rules.
+- If a daemon exit or `netpilot --cleanup` fails partway through (e.g. missing `nft`, `ip`, or `sysctl`, or permission error), failed entries remain saved so a subsequent `netpilot --cleanup` retries restoring the exact original values in a fresh process.
+- If `pbr-recovery.json` is reported corrupt: back it up (`cp -a /etc/netpilot/data/pbr-recovery.json /root/`), inspect the interfaces manually with `sysctl net.ipv4.conf.<dev>.rp_filter` and `ip rule show`, restore any remaining NetPilot-marked rules (`fwmark 0x4e500000/0xffff0000`) and original `rp_filter` values, and only then remove the corrupt file.
+
+### 6. Known OpenWrt 25.12 FreeRADIUS SQL Quirks
 
 - `freeradius3-mod-sql` does not automatically pull `freeradius3-mod-expr` (needed by stock `queries.conf` `%{tolower:...}`).
 - `freeradius3-common` (`3.2.10-r2`) omits `dictionary.rfc4818` (`Delegated-IPv6-Prefix`); `netpilot-radius-bridge doctor` reports it read-only, and administrators may add it manually or preview the change via `netpilot-radius-bridge wizard`.

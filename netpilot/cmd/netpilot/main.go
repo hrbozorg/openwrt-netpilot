@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"netpilot/internal/db"
+	"netpilot/internal/pbr"
 	"netpilot/internal/portal"
 	"netpilot/internal/radius"
 	"netpilot/internal/uci"
@@ -426,6 +428,7 @@ func runMain() error {
 	_ = flag.CommandLine.Parse(daemonArgs)
 
 	ifaces := parseIfacesCSV(*iface)
+	pbr.SetRecoveryFilePath(filepath.Join(db.ResolveStoreDir(*dbPath), "pbr-recovery.json"))
 
 	if *cleanup {
 		return runStandaloneCleanup(ifaces, portal.CleanupNetworking, os.Stderr)

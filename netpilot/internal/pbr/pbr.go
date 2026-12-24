@@ -224,10 +224,15 @@ func ApplyClientRouteWithMAC(clientIP, clientMAC, outIface string, killSwitch bo
 		return nil
 	}
 
-	// Allow asymmetric return traffic on VPN/multi-WAN tunnels (saving original value for clean restore).
-	saveOriginalRPFilter(dev)
+	// Allow asymmetric return traffic on VPN/multi-WAN tunnels (saving original value durably before mutating).
+	if err := saveOriginalRPFilter(dev); err != nil {
+		return fmt.Errorf("persist original rp_filter for %s: %w", dev, err)
+	}
 	_ = exec.Command("sysctl", "-w", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=2", dev)).Run()
 
+	if err := markRulesActive(); err != nil {
+		return fmt.Errorf("persist pbr active state: %w", err)
+	}
 	if err := syncDeviceRouting(dev, outIface, tid, fwmark, killSwitch); err != nil {
 		return err
 	}
@@ -418,6 +423,10 @@ func ensurePBRChains(lanIfaces []string) {
 	}
 	mu.Unlock()
 
+	if err := markRulesActive(); err != nil {
+		log.Printf("netpilot pbr: persist active state before chain setup failed: %v", err)
+		return
+	}
 	_ = exec.Command("nft", "add", "table", "inet", "netpilot").Run()
 	_ = exec.Command("nft", "add", "chain", "inet", "netpilot", "pbr_kill", "{", "type", "filter", "hook", "prerouting", "priority", "-175", ";", "policy", "accept", ";", "}").Run()
 	_ = exec.Command("nft", "add", "chain", "inet", "netpilot", "pbr_mark", "{", "type", "filter", "hook", "prerouting", "priority", "-170", ";", "policy", "accept", ";", "}").Run()
@@ -709,23 +718,37 @@ func parseNetPilotRules(rulesOut string) []netPilotRule {
 	return out
 }
 
-func saveOriginalRPFilter(dev string) {
+func saveOriginalRPFilter(dev string) error {
 	mu.Lock()
 	_, exists := origRPFilter[dev]
 	mu.Unlock()
 	if exists {
-		return
+		return nil
 	}
-	if out, err := exec.Command("sysctl", "-n", fmt.Sprintf("net.ipv4.conf.%s.rp_filter", dev)).Output(); err == nil {
-		val := strings.TrimSpace(string(out))
-		if val == "0" || val == "1" || val == "2" {
+	path := currentRecoveryFilePath()
+	rec, recExists, recErr := loadRecoveryRecord(path)
+	if recErr != nil {
+		return recErr
+	}
+	if recExists {
+		if prev, ok := rec.OrigRPFilter[dev]; ok {
 			mu.Lock()
-			if _, ok := origRPFilter[dev]; !ok {
-				origRPFilter[dev] = val
+			if _, inMem := origRPFilter[dev]; !inMem {
+				origRPFilter[dev] = prev
 			}
 			mu.Unlock()
+			return nil
 		}
 	}
+	out, err := exec.Command("sysctl", "-n", fmt.Sprintf("net.ipv4.conf.%s.rp_filter", dev)).Output()
+	if err != nil {
+		return fmt.Errorf("read current rp_filter for %s: %w", dev, err)
+	}
+	val := strings.TrimSpace(string(out))
+	if !isValidRPFilterValue(val) {
+		return fmt.Errorf("unexpected rp_filter value %q for %s", val, dev)
+	}
+	return persistRPFilterOriginal(dev, val)
 }
 
 func findChainsWithMarker(tableOut, needle string) []string {
@@ -791,15 +814,29 @@ func CleanupAllContext(ctx context.Context) error {
 		return err
 	}
 
+	var errs []error
+	recPath := currentRecoveryFilePath()
+	rec, recExists, recErr := loadRecoveryRecord(recPath)
+	if recErr != nil {
+		// Fail closed: corrupt/unreadable recovery record implies PBR state may exist.
+		errs = append(errs, recErr)
+	}
+
 	mu.Lock()
-	hasActiveRoutes := len(appliedRoutes) > 0 || pbrChainsSig != ""
+	if recExists && recErr == nil {
+		for dev, val := range rec.OrigRPFilter {
+			if _, ok := origRPFilter[dev]; !ok {
+				origRPFilter[dev] = val
+			}
+		}
+	}
+	hasActiveRoutes := (recExists && rec.RulesActive) || recErr != nil || len(origRPFilter) > 0 || len(appliedRoutes) > 0 || pbrChainsSig != ""
 	saved := make(map[string]string, len(origRPFilter))
 	for dev, val := range origRPFilter {
 		saved[dev] = val
 	}
 	mu.Unlock()
 
-	var errs []error
 	if _, err := exec.LookPath("nft"); err != nil {
 		if hasActiveRoutes {
 			errs = append(errs, fmt.Errorf("nft binary unavailable while PBR hooks may remain: %w", err))
@@ -872,6 +909,10 @@ func CleanupAllContext(ctx context.Context) error {
 	for _, dev := range restoredDevs {
 		delete(origRPFilter, dev)
 	}
+	remainingRP := make(map[string]string, len(origRPFilter))
+	for dev, val := range origRPFilter {
+		remainingRP[dev] = val
+	}
 	if len(errs) == 0 {
 		devSlots = map[string]int{}
 		appliedRoutes = map[string]appliedRoute{}
@@ -879,6 +920,26 @@ func CleanupAllContext(ctx context.Context) error {
 		nextSlot = 1
 	}
 	mu.Unlock()
+
+	// Persist durable recovery record state ONLY if it was not already corrupt (never overwrite corrupt evidence).
+	if recErr == nil {
+		if len(errs) == 0 && len(remainingRP) == 0 {
+			if recExists {
+				if rErr := removeRecoveryRecord(recPath); rErr != nil {
+					errs = append(errs, rErr)
+				}
+			}
+		} else if recExists || len(remainingRP) > 0 || hasActiveRoutes {
+			updated := recoveryRecord{
+				Version:      recoveryRecordVersion,
+				RulesActive:  hasActiveRoutes && len(errs) > 0,
+				OrigRPFilter: remainingRP,
+			}
+			if sErr := saveRecoveryRecord(recPath, updated); sErr != nil {
+				errs = append(errs, fmt.Errorf("persist remaining pbr recovery record: %w", sErr))
+			}
+		}
+	}
 
 	return errors.Join(errs...)
 }

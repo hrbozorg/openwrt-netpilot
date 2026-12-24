@@ -1618,7 +1618,7 @@ func CleanupNetworking(ifaces []string) error {
 }
 
 // CleanupNetworkingContext runs the complete network cleanup stage under ONE shared Context
-// deadline, checking ctx between subsystems and aggregating all errors.
+// deadline, running independent subsystems best-effort and aggregating all errors.
 func CleanupNetworkingContext(ctx context.Context, ifaces []string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1637,7 +1637,7 @@ func CleanupNetworkingContext(ctx context.Context, ifaces []string) error {
 	}
 	if err := ctx.Err(); err != nil {
 		errs = append(errs, fmt.Errorf("dhcp option114 cleanup skipped (deadline exceeded): %w", err))
-	} else if err := uci.SyncDHCPCaptiveOption114Context(ctx, "", false); err != nil {
+	} else if err := uci.SyncDHCPCaptiveOption114ContextRequired(ctx, "", false, true); err != nil {
 		errs = append(errs, fmt.Errorf("dhcp option114 cleanup: %w", err))
 	}
 	return errors.Join(errs...)

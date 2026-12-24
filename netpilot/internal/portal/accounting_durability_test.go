@@ -921,3 +921,88 @@ func TestAccountingOffSharedDeadlineSkipsPostExpiryWork(t *testing.T) {
 		t.Fatalf("expected 0 UDP send attempts after deadline expired, got %d", sendCalls.Load())
 	}
 }
+
+func TestColdStartQuarantinedOutboxAPIReportsQuarantined(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "cold-quar.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Seed a corrupt journal and durable quarantine marker BEFORE creating the Server.
+	if err := os.WriteFile(filepath.Join(store.Dir(), "accounting-txn.json"), []byte("{cold-corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := radius.NewAccountingOutbox(store.Dir(), 16); err == nil {
+		t.Fatal("expected initial NewAccountingOutbox to fail closed")
+	}
+
+	// Keep srv.Outbox strictly nil to exercise the real cold-start failure path.
+	srv := NewServer(store, []string{"br-lan"}, "strong-cold-secret-01", t.TempDir())
+	srv.DisableAuth = true
+	if srv.Outbox != nil {
+		t.Fatal("expected srv.Outbox to start nil")
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/radius/outbox", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on cold-start quarantined outbox, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if avail, _ := resp["available"].(bool); avail {
+		t.Fatalf("expected available=false, got %v", resp)
+	}
+	if q, _ := resp["quarantined"].(bool); !q {
+		t.Fatalf("expected quarantined=true on cold-start failure, got %v", resp)
+	}
+	if reason, _ := resp["quarantine_reason"].(string); reason == "" {
+		t.Fatalf("expected non-empty quarantine_reason, got %v", resp)
+	}
+	if _, hasPending := resp["pending_count"]; hasPending {
+		t.Fatalf("quarantined cold-start response must NOT advertise pending_count, got %v", resp)
+	}
+}
+
+func TestEmitAccountingOffUninitializedOutboxHonorsDeadline(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "init-dl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Hold the Outbox dir lock while srv.Outbox is nil.
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		_ = db.WithDirLock(store.Dir(), ".accounting-outbox.lock", func() error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	srv := NewServer(store, []string{"br-lan"}, "strong-initdl-secret-1", t.TempDir())
+	srv.Mode = "captive_portal"
+	srv.RadiusMode = "external"
+	srv.RadiusAcctOnOff = true
+	srv.RadiusServer = "198.51.100.20"
+	// srv.Outbox intentionally nil!
+
+	start := time.Now()
+	rep := srv.EmitAccountingOnOffReport("Accounting-Off", 6, 80*time.Millisecond)
+	if rep.Status != AcctOffPersistFailed || rep.Err == nil {
+		t.Fatalf("expected persist_failed when uninitialized outbox lock times out, got %+v", rep)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("EmitAccountingOnOffReport exceeded deadline during outbox init: %s", elapsed)
+	}
+	if srv.Outbox != nil {
+		t.Fatal("expected srv.Outbox to remain nil after timed-out init")
+	}
+}
