@@ -97,9 +97,84 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 	})
 
 	t.Run("no_active_state_optional_utilities_absent_is_clean", func(t *testing.T) {
+		SetRecoveryFilePath(filepath.Join(t.TempDir(), "tc-recovery.json"))
+		defer SetRecoveryFilePath("")
 		t.Setenv("PATH", t.TempDir())
 		if err := CleanupAllContextOpts(context.Background(), nil, CleanupOptions{RequireTC: false, RequireNFT: false}); err != nil {
 			t.Fatalf("expected clean when no utilities required, got %v", err)
+		}
+	})
+
+	t.Run("durable_iface_cleaned_even_when_removed_from_config", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedInterface("wlan9"); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate restart: clear in-memory caches.
+		InvalidateCache()
+
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "class" ] && [ "$2" = "show" ] && [ "$4" = "wlan9" ]; then
+  echo "class htb 1:999 root rate 1000Mbit ceil 1000Mbit"
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		// Run cleanup with only br-lan in current config (wlan9 removed!).
+		if err := CleanupAll([]string{"br-lan"}); err != nil {
+			t.Fatalf("expected cleanup to succeed removing durable wlan9 qdisc, got %v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if !strings.Contains(string(logged), "qdisc del dev wlan9 root") {
+			t.Fatalf("expected durable wlan9 root qdisc deleted, log=%q", string(logged))
+		}
+		if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected tc-recovery.json removed after clean verification, err=%v", statErr)
+		}
+	})
+
+	t.Run("missing_tc_with_durable_state_fails_even_with_empty_ifaces", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedInterface("wlan9"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", t.TempDir())
+		err := CleanupAllContextOpts(context.Background(), nil, CleanupOptions{RequireTC: false, RequireNFT: false})
+		if err == nil || !strings.Contains(err.Error(), "tc binary unavailable") {
+			t.Fatalf("expected missing tc error when durable tc state exists, got %v", err)
+		}
+		if _, statErr := os.Stat(recPath); statErr != nil {
+			t.Fatalf("expected tc-recovery.json retained while tc unavailable, err=%v", statErr)
+		}
+	})
+
+	t.Run("corrupt_tc_recovery_record_fails_closed", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := os.WriteFile(recPath, []byte("{bad-tc-rec"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", t.TempDir())
+		err := CleanupAllContextOpts(context.Background(), nil, CleanupOptions{RequireTC: false, RequireNFT: false})
+		if err == nil || !strings.Contains(err.Error(), "corrupt tc recovery record") {
+			t.Fatalf("expected fail-closed error on corrupt tc recovery record, got %v", err)
+		}
+		if b, rErr := os.ReadFile(recPath); rErr != nil || string(b) != "{bad-tc-rec" {
+			t.Fatalf("corrupt tc recovery record modified/deleted: err=%v data=%q", rErr, string(b))
 		}
 	})
 }

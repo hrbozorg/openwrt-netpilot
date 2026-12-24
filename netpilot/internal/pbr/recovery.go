@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,18 +39,36 @@ func currentRecoveryFilePath() string {
 	return p
 }
 
-// recoveryRecord persists PBR ownership state and pre-NetPilot rp_filter values so a fresh
-// process (e.g. `netpilot --cleanup` after an incomplete daemon exit) can detect PBR-owned
-// kernel state and restore original sysctl values without relying on process-local memory.
+// recoveryRecord persists PBR ownership state, NetPilot-owned route-table IDs, and
+// pre-NetPilot rp_filter values so a fresh process (e.g. `netpilot --cleanup` after an
+// incomplete daemon exit) can detect PBR-owned kernel state, retry flushing tables even
+// after policy rules are deleted, and restore original sysctl values.
 type recoveryRecord struct {
 	Version      int               `json:"version"`
 	RulesActive  bool              `json:"rules_active"`
+	RouteTables  []int             `json:"route_tables,omitempty"`
 	OrigRPFilter map[string]string `json:"orig_rp_filter,omitempty"`
 	UpdatedAt    string            `json:"updated_at"`
 }
 
 func isValidRPFilterValue(val string) bool {
 	return val == "0" || val == "1" || val == "2"
+}
+
+func isValidNetPilotTableID(tid int) bool {
+	// Never allow Linux reserved routing tables: 253 (default), 254 (main), 255 (local).
+	if tid == 253 || tid == 254 || tid == 255 {
+		return false
+	}
+	return tid >= baseTable+1 && tid <= baseTable+90
+}
+
+func parseNetPilotTableID(raw string) (int, bool) {
+	tid, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || !isValidNetPilotTableID(tid) {
+		return 0, false
+	}
+	return tid, true
 }
 
 func validateRecoveryRecord(rec recoveryRecord) error {
@@ -61,6 +81,11 @@ func validateRecoveryRecord(rec recoveryRecord) error {
 		}
 		if !isValidRPFilterValue(val) {
 			return fmt.Errorf("invalid pbr recovery record: rp_filter value %q for %s", val, dev)
+		}
+	}
+	for _, tid := range rec.RouteTables {
+		if !isValidNetPilotTableID(tid) {
+			return fmt.Errorf("invalid pbr recovery record: route table id %d outside NetPilot range (%d-%d)", tid, baseTable+1, baseTable+90)
 		}
 	}
 	return nil
@@ -206,6 +231,49 @@ func persistRPFilterOriginal(dev, val string) error {
 	}
 	mu.Unlock()
 	return nil
+}
+
+// persistRouteTableID durably records a NetPilot-owned route-table ID BEFORE NetPilot
+// creates or modifies routes in that table.
+func persistRouteTableID(tid int) error {
+	if !isValidNetPilotTableID(tid) {
+		return fmt.Errorf("refusing to persist out-of-range PBR route table id %d", tid)
+	}
+	path := currentRecoveryFilePath()
+	rec, exists, err := loadRecoveryRecord(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		rec = recoveryRecord{
+			Version:      recoveryRecordVersion,
+			OrigRPFilter: map[string]string{},
+		}
+	}
+	for _, existing := range rec.RouteTables {
+		if existing == tid && rec.RulesActive {
+			return nil
+		}
+	}
+	seen := map[int]bool{tid: true}
+	for _, existing := range rec.RouteTables {
+		seen[existing] = true
+	}
+	tables := make([]int, 0, len(seen))
+	for id := range seen {
+		tables = append(tables, id)
+	}
+	sort.Ints(tables)
+	rec.RouteTables = tables
+	rec.RulesActive = true
+	mu.Lock()
+	for k, v := range origRPFilter {
+		if _, ok := rec.OrigRPFilter[k]; !ok {
+			rec.OrigRPFilter[k] = v
+		}
+	}
+	mu.Unlock()
+	return saveRecoveryRecord(path, rec)
 }
 
 // markRulesActive persists RulesActive=true before PBR modifies nftables chains or ip rules.

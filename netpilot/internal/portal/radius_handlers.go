@@ -48,8 +48,10 @@ func (s *Server) ensureOutbox() *radius.AccountingOutbox {
 }
 
 // ensureOutboxContext acquires Server.mu and initializes the persistent Accounting Outbox
-// strictly within ctx (no detached goroutines, no post-deadline init work).
-// Note: synchronous POSIX fsync() syscalls inside Outbox recovery remain non-cancellable once entered.
+// with ctx-cancellable lock waits (no detached goroutines, no post-deadline init work).
+// Synchronous filesystem syscalls (MkdirAll, ReadFile, Write, Rename, fsync, dir fsync)
+// cannot be forcibly interrupted by Go context cancellation once entered and may exceed
+// the nominal deadline on slow or stalled storage.
 func (s *Server) ensureOutboxContext(ctx context.Context) *radius.AccountingOutbox {
 	if ctx == nil {
 		ctx = context.Background()

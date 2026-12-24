@@ -181,7 +181,9 @@ func ApplyClientRouteWithMAC(clientIP, clientMAC, outIface string, killSwitch bo
 		return nil
 	}
 
-	ensurePBRChains(lanIfaces)
+	if err := ensurePBRChains(lanIfaces); err != nil {
+		return fmt.Errorf("pbr chain/recovery setup aborted: %w", err)
+	}
 	slot := slotForDevice(dev)
 	tid := baseTable + slot
 	fwmark := fmt.Sprintf("0x%08x", markPrefix+slot)
@@ -191,6 +193,9 @@ func ApplyClientRouteWithMAC(clientIP, clientMAC, outIface string, killSwitch bo
 	qV6KillComment := quotedComment(v6KillComment)
 
 	if !up && killSwitch {
+		if err := persistRouteTableID(tid); err != nil {
+			return fmt.Errorf("persist pbr route table %d before kill-switch blackhole: %w", tid, err)
+		}
 		if out, err := exec.Command("ip", "route", "replace", "blackhole", "default", "table", fmt.Sprintf("%d", tid), "metric", "4096").CombinedOutput(); err != nil {
 			log.Printf("netpilot pbr: blackhole route table %d: %v (%s)", tid, err, strings.TrimSpace(string(out)))
 		}
@@ -230,8 +235,8 @@ func ApplyClientRouteWithMAC(clientIP, clientMAC, outIface string, killSwitch bo
 	}
 	_ = exec.Command("sysctl", "-w", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=2", dev)).Run()
 
-	if err := markRulesActive(); err != nil {
-		return fmt.Errorf("persist pbr active state: %w", err)
+	if err := persistRouteTableID(tid); err != nil {
+		return fmt.Errorf("persist pbr route table %d: %w", tid, err)
 	}
 	if err := syncDeviceRouting(dev, outIface, tid, fwmark, killSwitch); err != nil {
 		return err
@@ -414,19 +419,20 @@ func lookupGateway(dev, origName string) string {
 	return ""
 }
 
-func ensurePBRChains(lanIfaces []string) {
+func ensurePBRChains(lanIfaces []string) error {
+	// Always validate/commit the durable recovery marker BEFORE any early-return cache hit
+	// or PBR-owned nftables mutation.
+	if err := markRulesActive(); err != nil {
+		return fmt.Errorf("persist pbr active state before chain setup: %w", err)
+	}
 	lanSig := strings.Join(lanIfaces, ",")
 	mu.Lock()
 	if pbrChainsSig == lanSig {
 		mu.Unlock()
-		return
+		return nil
 	}
 	mu.Unlock()
 
-	if err := markRulesActive(); err != nil {
-		log.Printf("netpilot pbr: persist active state before chain setup failed: %v", err)
-		return
-	}
 	_ = exec.Command("nft", "add", "table", "inet", "netpilot").Run()
 	_ = exec.Command("nft", "add", "chain", "inet", "netpilot", "pbr_kill", "{", "type", "filter", "hook", "prerouting", "priority", "-175", ";", "policy", "accept", ";", "}").Run()
 	_ = exec.Command("nft", "add", "chain", "inet", "netpilot", "pbr_mark", "{", "type", "filter", "hook", "prerouting", "priority", "-170", ";", "policy", "accept", ";", "}").Run()
@@ -472,6 +478,7 @@ func ensurePBRChains(lanIfaces []string) {
 	mu.Lock()
 	pbrChainsSig = lanSig
 	mu.Unlock()
+	return nil
 }
 
 // ensurePasswallCoexist inserts a top return rule for NetPilot PBR fwmark in any Passwall/Passwall2
@@ -822,6 +829,7 @@ func CleanupAllContext(ctx context.Context) error {
 		errs = append(errs, recErr)
 	}
 
+	recordedTables := map[int]bool{}
 	mu.Lock()
 	if recExists && recErr == nil {
 		for dev, val := range rec.OrigRPFilter {
@@ -829,8 +837,11 @@ func CleanupAllContext(ctx context.Context) error {
 				origRPFilter[dev] = val
 			}
 		}
+		for _, tid := range rec.RouteTables {
+			recordedTables[tid] = true
+		}
 	}
-	hasActiveRoutes := (recExists && rec.RulesActive) || recErr != nil || len(origRPFilter) > 0 || len(appliedRoutes) > 0 || pbrChainsSig != ""
+	hasActiveRoutes := (recExists && rec.RulesActive) || recErr != nil || len(recordedTables) > 0 || len(origRPFilter) > 0 || len(appliedRoutes) > 0 || pbrChainsSig != ""
 	saved := make(map[string]string, len(origRPFilter))
 	for dev, val := range origRPFilter {
 		saved[dev] = val
@@ -862,28 +873,66 @@ func CleanupAllContext(ctx context.Context) error {
 		}
 	}
 
+	tablesToFlush := make(map[int]bool, len(recordedTables))
+	for tid := range recordedTables {
+		tablesToFlush[tid] = true
+	}
+	flushedOK := map[int]bool{}
 	if _, err := exec.LookPath("ip"); err != nil {
 		if hasActiveRoutes {
 			errs = append(errs, fmt.Errorf("ip binary unavailable while PBR rules/tables may remain: %w", err))
 		}
 	} else if err := ctx.Err(); err != nil {
 		errs = append(errs, fmt.Errorf("pbr cleanup canceled before ip rule check: %w", err))
-	} else if rulesOut, err := runCleanupCmdCtx(ctx, "ip", "rule", "show"); err != nil {
-		errs = append(errs, fmt.Errorf("ip rule show: %w (%s)", err, strings.TrimSpace(string(rulesOut))))
 	} else {
-		flushed := map[string]bool{}
-		for _, r := range parseNetPilotRules(string(rulesOut)) {
-			if dOut, dErr := runCleanupCmdCtx(ctx, "ip", "rule", "del", "fwmark", r.Fwmark, "table", r.Table); dErr != nil {
-				errs = append(errs, fmt.Errorf("ip rule del fwmark %s table %s: %w (%s)", r.Fwmark, r.Table, dErr, strings.TrimSpace(string(dOut))))
-			}
-			if !flushed[r.Table] {
-				flushed[r.Table] = true
-				if fOut, fErr := runCleanupCmdCtx(ctx, "ip", "route", "flush", "table", r.Table); fErr != nil {
-					errs = append(errs, fmt.Errorf("ip route flush table %s: %w (%s)", r.Table, fErr, strings.TrimSpace(string(fOut))))
+		if rulesOut, err := runCleanupCmdCtx(ctx, "ip", "rule", "show"); err != nil {
+			errs = append(errs, fmt.Errorf("ip rule show: %w (%s)", err, strings.TrimSpace(string(rulesOut))))
+		} else {
+			for _, r := range parseNetPilotRules(string(rulesOut)) {
+				tid, validTID := parseNetPilotTableID(r.Table)
+				if validTID {
+					tablesToFlush[tid] = true
+				}
+				if dOut, dErr := runCleanupCmdCtx(ctx, "ip", "rule", "del", "fwmark", r.Fwmark, "table", r.Table); dErr != nil {
+					errs = append(errs, fmt.Errorf("ip rule del fwmark %s table %s: %w (%s)", r.Fwmark, r.Table, dErr, strings.TrimSpace(string(dOut))))
+				}
+				if validTID && !flushedOK[tid] {
+					if fOut, fErr := runCleanupCmdCtx(ctx, "ip", "route", "flush", "table", strconv.Itoa(tid)); fErr != nil {
+						errs = append(errs, fmt.Errorf("ip route flush table %d: %w (%s)", tid, fErr, strings.TrimSpace(string(fOut))))
+					} else {
+						flushedOK[tid] = true
+					}
 				}
 			}
 		}
+		// Retry every durably recorded NetPilot table independently even when its policy rule
+		// no longer appears in `ip rule show` (e.g. previous run deleted rule then flush failed).
+		pendingTIDs := make([]int, 0, len(tablesToFlush))
+		for tid := range tablesToFlush {
+			if !flushedOK[tid] {
+				pendingTIDs = append(pendingTIDs, tid)
+			}
+		}
+		sort.Ints(pendingTIDs)
+		for _, tid := range pendingTIDs {
+			if err := ctx.Err(); err != nil {
+				errs = append(errs, fmt.Errorf("pbr cleanup canceled before route flush table %d: %w", tid, err))
+				break
+			}
+			if fOut, fErr := runCleanupCmdCtx(ctx, "ip", "route", "flush", "table", strconv.Itoa(tid)); fErr != nil {
+				errs = append(errs, fmt.Errorf("ip route flush table %d: %w (%s)", tid, fErr, strings.TrimSpace(string(fOut))))
+			} else {
+				flushedOK[tid] = true
+			}
+		}
 	}
+	var remainingTables []int
+	for tid := range tablesToFlush {
+		if !flushedOK[tid] {
+			remainingTables = append(remainingTables, tid)
+		}
+	}
+	sort.Ints(remainingTables)
 
 	restoredDevs := make([]string, 0, len(saved))
 	if len(saved) > 0 {
@@ -923,16 +972,17 @@ func CleanupAllContext(ctx context.Context) error {
 
 	// Persist durable recovery record state ONLY if it was not already corrupt (never overwrite corrupt evidence).
 	if recErr == nil {
-		if len(errs) == 0 && len(remainingRP) == 0 {
+		if len(errs) == 0 && len(remainingRP) == 0 && len(remainingTables) == 0 {
 			if recExists {
 				if rErr := removeRecoveryRecord(recPath); rErr != nil {
 					errs = append(errs, rErr)
 				}
 			}
-		} else if recExists || len(remainingRP) > 0 || hasActiveRoutes {
+		} else if recExists || len(remainingRP) > 0 || len(remainingTables) > 0 || hasActiveRoutes {
 			updated := recoveryRecord{
 				Version:      recoveryRecordVersion,
 				RulesActive:  hasActiveRoutes && len(errs) > 0,
+				RouteTables:  remainingTables,
 				OrigRPFilter: remainingRP,
 			}
 			if sErr := saveRecoveryRecord(recPath, updated); sErr != nil {

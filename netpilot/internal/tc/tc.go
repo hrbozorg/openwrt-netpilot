@@ -137,6 +137,9 @@ func ApplyLimit(iface, ip string, downKbps, upKbps int) error {
 }
 
 func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
+	if err := recordOwnedInterface(iface); err != nil {
+		return fmt.Errorf("persist tc interface ownership (%s): %w", iface, err)
+	}
 	_ = exec.Command(tcBin, "qdisc", "add", "dev", iface, "root", "handle", "1:", "htb", "default", "999").Run()
 	_ = exec.Command(tcBin, "class", "replace", "dev", iface, "parent", "1:", "classid", "1:999",
 		"htb", "rate", "1000mbit", "ceil", "1000mbit").Run()
@@ -157,6 +160,9 @@ func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
 }
 
 func applyTCUploadLimit(tcBin, iface, ip string, upKbps int) error {
+	if err := recordOwnedInterface(iface); err != nil {
+		return fmt.Errorf("persist tc interface ownership (%s): %w", iface, err)
+	}
 	_ = exec.Command(tcBin, "qdisc", "add", "dev", iface, "handle", "ffff:", "ingress").Run()
 	ensureTCIngressLocalBypass(iface)
 	classID := ipToClassID(ip)
@@ -967,6 +973,8 @@ func CleanupAllContext(ctx context.Context, ifaces []string) error {
 }
 
 // CleanupAllContextOpts runs tc/nft/iptables cleanup under ctx with explicit required-utility flags.
+// It merges any durably tracked NetPilot-owned interfaces from tc-recovery.json with ifaces
+// so interfaces removed from current configuration are still inspected and cleaned up.
 func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -974,39 +982,98 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 	InvalidateCache()
 
 	var errs []error
+	recPath := currentRecoveryFilePath()
+	rec, recExists, recErr := loadRecoveryRecord(recPath)
+	if recErr != nil {
+		// Fail closed: corrupt/unreadable TC recovery inventory implies TC state may remain.
+		errs = append(errs, recErr)
+	}
+
+	ifaceSet := map[string]bool{}
+	recordedSet := map[string]bool{}
+	for _, ifc := range ifaces {
+		if t := strings.TrimSpace(ifc); t != "" {
+			ifaceSet[t] = true
+		}
+	}
+	if recErr == nil {
+		for _, ifc := range rec.Ifaces {
+			if t := strings.TrimSpace(ifc); t != "" {
+				ifaceSet[t] = true
+				recordedSet[t] = true
+			}
+		}
+	}
+	allIfaces := make([]string, 0, len(ifaceSet))
+	for ifc := range ifaceSet {
+		allIfaces = append(allIfaces, ifc)
+	}
+	sort.Strings(allIfaces)
+
+	requireTC := (opts.RequireTC && len(ifaces) > 0) || len(recordedSet) > 0 || recErr != nil
+	cleanIfaces := map[string]bool{}
 	if _, err := exec.LookPath("tc"); err != nil {
-		if opts.RequireTC && len(ifaces) > 0 {
+		if requireTC {
 			errs = append(errs, fmt.Errorf("tc binary unavailable while NetPilot qdiscs/filters may remain: %w", err))
 		}
 	} else {
-		for _, ifc := range ifaces {
-			ifc = strings.TrimSpace(ifc)
-			if ifc == "" {
-				continue
-			}
+		for _, ifc := range allIfaces {
 			if err := ctx.Err(); err != nil {
 				errs = append(errs, fmt.Errorf("tc cleanup canceled before %s: %w", ifc, err))
 				break
 			}
+			ifcOK := true
 			if out, err := runCleanupCmdCtx(ctx, "tc", "class", "show", "dev", ifc); err != nil {
+				ifcOK = false
 				errs = append(errs, fmt.Errorf("tc class show dev %s: %w (%s)", ifc, err, strings.TrimSpace(string(out))))
 			} else if ShouldDeleteRootHTB(string(out)) {
 				if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "qdisc", "del", "dev", ifc, "root"); dErr != nil {
+					ifcOK = false
 					errs = append(errs, fmt.Errorf("tc qdisc del dev %s root: %w (%s)", ifc, dErr, strings.TrimSpace(string(dOut))))
 				}
 			}
 			if err := ctx.Err(); err != nil {
+				ifcOK = false
 				errs = append(errs, fmt.Errorf("tc ingress cleanup canceled before %s: %w", ifc, err))
 				break
 			}
 			if out, err := runCleanupCmdCtx(ctx, "tc", "filter", "show", "dev", ifc, "parent", "ffff:"); err != nil {
+				ifcOK = false
 				errs = append(errs, fmt.Errorf("tc filter show dev %s ingress: %w (%s)", ifc, err, strings.TrimSpace(string(out))))
 			} else if ShouldDeleteIngress(string(out)) {
 				if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "qdisc", "del", "dev", ifc, "ingress"); dErr != nil {
+					ifcOK = false
 					errs = append(errs, fmt.Errorf("tc qdisc del dev %s ingress: %w (%s)", ifc, dErr, strings.TrimSpace(string(dOut))))
 				}
 			}
+			if ifcOK {
+				cleanIfaces[ifc] = true
+			}
 		}
+	}
+
+	// Update durable TC interface inventory (never overwrite corrupt evidence).
+	if recErr == nil {
+		var remaining []string
+		for ifc := range recordedSet {
+			if !cleanIfaces[ifc] {
+				remaining = append(remaining, ifc)
+			}
+		}
+		sort.Strings(remaining)
+		recoveryMu.Lock()
+		if len(remaining) == 0 {
+			if recExists {
+				if rErr := removeRecoveryRecord(recPath); rErr != nil {
+					errs = append(errs, rErr)
+				}
+			}
+		} else {
+			if sErr := saveRecoveryRecord(recPath, recoveryRecord{Version: recoveryRecordVersion, Ifaces: remaining}); sErr != nil {
+				errs = append(errs, fmt.Errorf("persist remaining tc recovery record: %w", sErr))
+			}
+		}
+		recoveryMu.Unlock()
 	}
 
 	if err := ctx.Err(); err != nil {

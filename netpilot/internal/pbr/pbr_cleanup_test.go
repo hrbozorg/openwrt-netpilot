@@ -229,6 +229,158 @@ func TestCleanupAllFailsClosedOnCorruptRecoveryRecord(t *testing.T) {
 	}
 }
 
+func TestApplyClientRouteAbortsOnRecoveryMarkerFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh stub commands required")
+	}
+	recPath := filepath.Join(t.TempDir(), "pbr-recovery.json")
+	SetRecoveryFilePath(recPath)
+	defer SetRecoveryFilePath("")
+
+	// Seed corrupt recovery record AND pretend pbrChainsSig already matches cached signature.
+	if err := os.WriteFile(recPath, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	pbrChainsSig = "br-lan"
+	appliedRoutes = map[string]appliedRoute{}
+	origRPFilter = map[string]string{}
+	devSlots = map[string]int{}
+	nextSlot = 1
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		pbrChainsSig = ""
+		appliedRoutes = map[string]appliedRoute{}
+		devSlots = map[string]int{}
+		nextSlot = 1
+		mu.Unlock()
+	}()
+
+	bin := t.TempDir()
+	mutLog := filepath.Join(t.TempDir(), "mutations.log")
+	writeStub(t, bin, "nft", `echo "nft $*" >> `+mutLog+`; exit 0`)
+	writeStub(t, bin, "ip", `echo "ip $*" >> `+mutLog+`; exit 0`)
+	writeStub(t, bin, "sysctl", `echo "sysctl $*" >> `+mutLog+`; exit 0`)
+	t.Setenv("PATH", bin)
+
+	// Down interface (nonexistent name) + killSwitch=true MUST abort before ANY mutation.
+	err := ApplyClientRouteWithMAC("198.18.20.10", "02:aa:bb:cc:dd:10", "nonexistent-vpn0", true, []string{"br-lan"})
+	if err == nil {
+		t.Fatal("expected ApplyClientRouteWithMAC to abort when recovery marker is corrupt")
+	}
+	if b, _ := os.ReadFile(mutLog); len(strings.TrimSpace(string(b))) != 0 {
+		t.Fatalf("NO nft/ip/sysctl mutation may run after recovery marker failure, got:\n%s", string(b))
+	}
+
+	// Now remove corrupt record -> normal kill-switch setup persists recovery record + route table ID and succeeds.
+	if err := os.Remove(recPath); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	pbrChainsSig = ""
+	mu.Unlock()
+	if err := ApplyClientRouteWithMAC("198.18.20.10", "02:aa:bb:cc:dd:10", "nonexistent-vpn0", true, []string{"br-lan"}); err != nil {
+		t.Fatalf("expected normal kill-switch setup to succeed with healthy recovery path, got %v", err)
+	}
+	rec, exists, rErr := loadRecoveryRecord(recPath)
+	if rErr != nil || !exists || !rec.RulesActive || len(rec.RouteTables) != 1 {
+		t.Fatalf("expected durable RulesActive=true and persisted route table, got exists=%v rec=%+v err=%v", exists, rec, rErr)
+	}
+}
+
+func TestCleanupAllRetriesRecordedRouteTableAfterRuleDeleted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh stub commands required")
+	}
+	recPath := filepath.Join(t.TempDir(), "pbr-recovery.json")
+	SetRecoveryFilePath(recPath)
+	defer SetRecoveryFilePath("")
+
+	if err := persistRouteTableID(201); err != nil {
+		t.Fatal(err)
+	}
+
+	bin := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "ip.log")
+	allowFlush := filepath.Join(t.TempDir(), "allow-flush")
+	rulePresent := filepath.Join(t.TempDir(), "rule-present")
+	if err := os.WriteFile(rulePresent, []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, bin, "nft", "exit 0")
+	writeStub(t, bin, "ip", `
+echo "$*" >> `+logFile+`
+if [ "$1" = "rule" ] && [ "$2" = "show" ]; then
+  if [ -f "`+rulePresent+`" ]; then
+    echo "201:	from all fwmark 0x4e500001/0xffff00ff lookup 201"
+  fi
+  exit 0
+fi
+if [ "$1" = "rule" ] && [ "$2" = "del" ]; then
+  rm -f "`+rulePresent+`"
+  exit 0
+fi
+if [ "$1" = "route" ] && [ "$2" = "flush" ] && [ "$4" = "201" ]; then
+  if [ ! -f "`+allowFlush+`" ]; then
+    echo "flush temporarily failed" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+`)
+	t.Setenv("PATH", bin)
+
+	// First cleanup: rule del succeeds (rule disappears), route flush table 201 fails.
+	if err := CleanupAll(); err == nil || !strings.Contains(err.Error(), "201") {
+		t.Fatalf("expected table 201 flush failure on first cleanup, got %v", err)
+	}
+	// Clear all package-global state.
+	mu.Lock()
+	origRPFilter = map[string]string{}
+	appliedRoutes = map[string]appliedRoute{}
+	pbrChainsSig = ""
+	devSlots = map[string]int{}
+	nextSlot = 1
+	mu.Unlock()
+
+	rec, exists, rErr := loadRecoveryRecord(recPath)
+	if rErr != nil || !exists || len(rec.RouteTables) != 1 || rec.RouteTables[0] != 201 {
+		t.Fatalf("expected table 201 preserved in recovery record, got exists=%v rec=%+v err=%v", exists, rec, rErr)
+	}
+
+	// Second cleanup: ip rule show returns NO NetPilot rules, flush now succeeds.
+	if err := os.WriteFile(logFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(allowFlush, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanupAll(); err != nil {
+		t.Fatalf("expected second cleanup to succeed, got %v", err)
+	}
+	logged, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(logged), "route flush table 201") {
+		t.Fatalf("expected second cleanup to retry ip route flush table 201, log=%q", string(logged))
+	}
+	if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected recovery record removed only after flush succeeded, err=%v", statErr)
+	}
+}
+
+func TestValidateRecoveryRecordRejectsArbitraryTableID(t *testing.T) {
+	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{254}}); err == nil {
+		t.Fatal("expected main table 254 rejected")
+	}
+	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{0}}); err == nil {
+		t.Fatal("expected table 0 rejected")
+	}
+	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{999}}); err == nil {
+		t.Fatal("expected table 999 rejected")
+	}
+}
+
 func TestCleanupAllPreservesFailedRPFilterForRetry(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sh stub commands required")

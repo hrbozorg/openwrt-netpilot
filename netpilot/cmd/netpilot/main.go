@@ -21,6 +21,7 @@ import (
 	"netpilot/internal/pbr"
 	"netpilot/internal/portal"
 	"netpilot/internal/radius"
+	"netpilot/internal/tc"
 	"netpilot/internal/uci"
 )
 
@@ -428,7 +429,10 @@ func runMain() error {
 	_ = flag.CommandLine.Parse(daemonArgs)
 
 	ifaces := parseIfacesCSV(*iface)
-	pbr.SetRecoveryFilePath(filepath.Join(db.ResolveStoreDir(*dbPath), "pbr-recovery.json"))
+	storeDir := db.ResolveStoreDir(*dbPath)
+	pbr.SetRecoveryFilePath(filepath.Join(storeDir, "pbr-recovery.json"))
+	tc.SetRecoveryFilePath(filepath.Join(storeDir, "tc-recovery.json"))
+	uci.SetOption114StatePath(filepath.Join(storeDir, "dhcp-option114-pending.json"))
 
 	if *cleanup {
 		return runStandaloneCleanup(ifaces, portal.CleanupNetworking, os.Stderr)

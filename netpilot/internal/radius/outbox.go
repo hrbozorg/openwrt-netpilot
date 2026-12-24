@@ -172,10 +172,14 @@ func NewAccountingOutbox(dir string, maxEvents int) (*AccountingOutbox, error) {
 	return NewAccountingOutboxContext(context.Background(), dir, maxEvents)
 }
 
-// NewAccountingOutboxContext opens (or recovers) the persistent Accounting Outbox inside dir
-// bounded by ctx across in-process mutex wait, directory lock acquisition, and cross-process
-// flock polling. Note: synchronous POSIX fsync() / directory fsync() syscalls cannot be
-// forcibly interrupted by Go context cancellation once entered.
+// NewAccountingOutboxContext opens (or recovers) the persistent Accounting Outbox inside dir.
+//
+// Deadline semantics:
+//   - Cancellable: in-process mutex waits (o.mu), directory lock acquisition, and cross-process
+//     Unix flock polling honor ctx, with ctx.Err() checked between recoverable stages.
+//   - Non-cancellable: synchronous filesystem syscalls (MkdirAll, ReadFile, Write, Rename, fsync,
+//     and directory fsync) cannot be forcibly interrupted by Go context cancellation once entered
+//     and may exceed the nominal deadline on slow or stalled storage.
 func NewAccountingOutboxContext(ctx context.Context, dir string, maxEvents int) (*AccountingOutbox, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -191,6 +195,9 @@ func NewAccountingOutboxContext(ctx context.Context, dir string, maxEvents int) 
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("create outbox dir %s: %w", dir, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("outbox init canceled after directory check: %w", err)
 	}
 	ob := &AccountingOutbox{
 		dir:       dir,
@@ -244,7 +251,7 @@ func (o *AccountingOutbox) loadContext(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return o.loadLocked()
+		return o.loadLockedContext(ctx)
 	})
 }
 
@@ -341,10 +348,23 @@ func (o *AccountingOutbox) readQuarantineStatus() (bool, string) {
 }
 
 func (o *AccountingOutbox) loadLocked() error {
+	return o.loadLockedContext(context.Background())
+}
+
+func (o *AccountingOutbox) loadLockedContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Phase -1: persistent quarantine check. Once a corrupt/invalid transaction journal is
 	// quarantined, ALL subsequent operations fail closed until explicit operator recovery.
 	if qActive, qReason := o.readQuarantineStatus(); qActive {
 		return fmt.Errorf("accounting outbox QUARANTINED (%s); refusing to load stale outbox/state files", qReason)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Phase 0: if a write-ahead transaction journal exists, replay it ONLY if fully valid.
@@ -352,6 +372,9 @@ func (o *AccountingOutbox) loadLocked() error {
 	// quarantine marker and FAILS CLOSED so recovery never silently falls back to stale files.
 	txnPath := filepath.Join(o.dir, outboxTxnFileName)
 	if tb, tErr := os.ReadFile(txnPath); tErr == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if len(strings.TrimSpace(string(tb))) == 0 {
 			reason := fmt.Sprintf("empty %s detected", outboxTxnFileName)
 			if qErr := o.writeQuarantineLocked(reason, outboxTxnFileName); qErr != nil {

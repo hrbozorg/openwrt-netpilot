@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"netpilot/internal/db"
@@ -733,9 +736,124 @@ func SyncDHCPCaptiveOption114Context(ctx context.Context, portalAPIURL string, e
 	return SyncDHCPCaptiveOption114ContextRequired(ctx, portalAPIURL, enabled, false)
 }
 
+const (
+	defaultOption114StatePath = "/etc/netpilot/data/dhcp-option114-pending.json"
+	option114StateVersion     = 1
+)
+
+var (
+	opt114Mu        sync.Mutex
+	opt114StatePath = defaultOption114StatePath
+	dnsmasqInitPath = "/etc/init.d/dnsmasq"
+)
+
+// SetOption114StatePath overrides the durable DHCP Option 114 reload-pending marker path.
+// Passing an empty string restores the default path.
+func SetOption114StatePath(path string) {
+	opt114Mu.Lock()
+	if strings.TrimSpace(path) == "" {
+		opt114StatePath = defaultOption114StatePath
+	} else {
+		opt114StatePath = path
+	}
+	opt114Mu.Unlock()
+}
+
+func currentOption114StatePath() string {
+	opt114Mu.Lock()
+	p := opt114StatePath
+	opt114Mu.Unlock()
+	return p
+}
+
+type option114PendingState struct {
+	Version       int    `json:"version"`
+	ReloadPending bool   `json:"reload_pending"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+func loadOption114Pending(path string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read dhcp option114 state %s: %w", filepath.Base(path), err)
+	}
+	if len(strings.TrimSpace(string(b))) == 0 {
+		return false, fmt.Errorf("dhcp option114 state %s is empty", filepath.Base(path))
+	}
+	var st option114PendingState
+	if jErr := json.Unmarshal(b, &st); jErr != nil {
+		return false, fmt.Errorf("corrupt dhcp option114 state %s: %w", filepath.Base(path), jErr)
+	}
+	if st.Version != option114StateVersion {
+		return false, fmt.Errorf("unsupported dhcp option114 state version %d", st.Version)
+	}
+	return st.ReloadPending, nil
+}
+
+func saveOption114Pending(path string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create dhcp option114 state dir: %w", err)
+	}
+	data, err := json.MarshalIndent(option114PendingState{
+		Version:       option114StateVersion,
+		ReloadPending: true,
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".dhcp-opt114-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp dhcp option114 state: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return syncDir(dir)
+}
+
+func clearOption114Pending(path string) error {
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("remove dhcp option114 state %s: %w", filepath.Base(path), err)
+	}
+	return syncDir(filepath.Dir(path))
+}
+
 // SyncDHCPCaptiveOption114ContextRequired runs DHCP Option 114 synchronization under ctx.
 // When required is true (e.g. during OpenWrt cleanup), missing `uci` is reported as an error
-// instead of silently claiming cleanup succeeded.
+// instead of silently claiming cleanup succeeded. Runtime `dnsmasq reload` completion is tracked
+// separately in dhcp-option114-pending.json so a failed or canceled reload is always retried
+// even when UCI config already matches (`changed == false`).
 func SyncDHCPCaptiveOption114ContextRequired(ctx context.Context, portalAPIURL string, enabled bool, required bool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -745,6 +863,11 @@ func SyncDHCPCaptiveOption114ContextRequired(ctx context.Context, portalAPIURL s
 			return fmt.Errorf("uci binary unavailable while DHCP Option 114 cleanup is required: %w", err)
 		}
 		return nil
+	}
+	statePath := currentOption114StatePath()
+	reloadPending, stateErr := loadOption114Pending(statePath)
+	if stateErr != nil {
+		return stateErr
 	}
 	runCmd := func(name string, args ...string) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
@@ -760,26 +883,37 @@ func SyncDHCPCaptiveOption114ContextRequired(ctx context.Context, portalAPIURL s
 		}
 	}
 	kept, changed := filterOption114(strings.Fields(strings.TrimSpace(string(out))), portalAPIURL, enabled)
-	if !changed {
+	if !changed && !reloadPending {
 		return nil
 	}
 	var errs []error
-	if _, dErr := runCmd("uci", "-q", "delete", "dhcp.lan.dhcp_option"); dErr != nil {
-		var ee *exec.ExitError
-		if !errors.As(dErr, &ee) || ee.ExitCode() != 1 {
-			errs = append(errs, fmt.Errorf("uci delete dhcp.lan.dhcp_option: %w", dErr))
+	if changed {
+		// Persist reload_pending BEFORE committing UCI so a crash, context expiry, or failed
+		// reload always causes the next invocation to reconcile dnsmasq runtime state.
+		if pErr := saveOption114Pending(statePath); pErr != nil {
+			return fmt.Errorf("persist dhcp option114 reload-pending state: %w", pErr)
+		}
+		if _, dErr := runCmd("uci", "-q", "delete", "dhcp.lan.dhcp_option"); dErr != nil {
+			var ee *exec.ExitError
+			if !errors.As(dErr, &ee) || ee.ExitCode() != 1 {
+				errs = append(errs, fmt.Errorf("uci delete dhcp.lan.dhcp_option: %w", dErr))
+			}
+		}
+		for _, opt := range kept {
+			if _, aErr := runCmd("uci", "add_list", "dhcp.lan.dhcp_option="+opt); aErr != nil {
+				errs = append(errs, fmt.Errorf("uci add_list dhcp.lan.dhcp_option: %w", aErr))
+			}
+		}
+		if _, cErr := runCmd("uci", "commit", "dhcp"); cErr != nil {
+			errs = append(errs, fmt.Errorf("uci commit dhcp: %w", cErr))
 		}
 	}
-	for _, opt := range kept {
-		if _, aErr := runCmd("uci", "add_list", "dhcp.lan.dhcp_option="+opt); aErr != nil {
-			errs = append(errs, fmt.Errorf("uci add_list dhcp.lan.dhcp_option: %w", aErr))
-		}
-	}
-	if _, cErr := runCmd("uci", "commit", "dhcp"); cErr != nil {
-		errs = append(errs, fmt.Errorf("uci commit dhcp: %w", cErr))
-	}
-	if _, rErr := runCmd("/etc/init.d/dnsmasq", "reload"); rErr != nil {
+	if _, rErr := runCmd(dnsmasqInitPath, "reload"); rErr != nil {
 		errs = append(errs, fmt.Errorf("dnsmasq reload: %w", rErr))
+	} else if len(errs) == 0 {
+		if clErr := clearOption114Pending(statePath); clErr != nil {
+			errs = append(errs, clErr)
+		}
 	}
 	return errors.Join(errs...)
 }
