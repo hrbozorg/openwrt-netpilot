@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -86,6 +88,69 @@ func TestLinuxFileOwnershipSpecialBitsAndXattrsPreserved(t *testing.T) {
 		if !found {
 			t.Fatalf("xattr user.netpilot_test lost after rollback: %+v", xas)
 		}
+	}
+
+	// Inspect the persistent backup manifest on disk (not just in-memory rollback).
+	manifestPath := filepath.Join(rep.BackupDir, "pre-install", "metadata.json")
+	mInfo, err := os.Stat(manifestPath)
+	if err != nil {
+		t.Fatalf("missing backup metadata manifest: %v", err)
+	}
+	if mInfo.Mode().Perm() != 0600 {
+		t.Fatalf("metadata.json perm = %#o, want 0600", mInfo.Mode().Perm())
+	}
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct {
+		OrigPath  string      `json:"orig_path"`
+		Mode      os.FileMode `json:"mode"`
+		HasOwner  bool        `json:"has_owner"`
+		UID       int         `json:"uid"`
+		GID       int         `json:"gid"`
+		HasXattrs bool        `json:"has_xattrs"`
+		Xattrs    []struct {
+			Name        string `json:"name"`
+			ValueBase64 string `json:"value_base64"`
+		} `json:"xattrs"`
+	}
+	if err := json.Unmarshal(rawManifest, &entries); err != nil {
+		t.Fatalf("invalid metadata.json: %v", err)
+	}
+	var matched bool
+	for _, e := range entries {
+		if e.OrigPath != clientsPath {
+			continue
+		}
+		matched = true
+		if !e.HasOwner || e.UID != testUID || e.GID != testGID {
+			t.Fatalf("manifest owner mismatch: %+v", e)
+		}
+		if fullPermMode(e.Mode) != wantMode {
+			t.Fatalf("manifest mode mismatch: got %#o want %#o", fullPermMode(e.Mode), wantMode)
+		}
+		if wantXattr {
+			if !e.HasXattrs || len(e.Xattrs) == 0 {
+				t.Fatalf("manifest missing persisted xattrs: %+v", e)
+			}
+			foundXA := false
+			for _, xa := range e.Xattrs {
+				if xa.Name == "user.netpilot_test" {
+					dec, dErr := base64.StdEncoding.DecodeString(xa.ValueBase64)
+					if dErr != nil || string(dec) != "meta-v1" {
+						t.Fatalf("manifest xattr decode mismatch: err=%v got=%q", dErr, string(dec))
+					}
+					foundXA = true
+				}
+			}
+			if !foundXA {
+				t.Fatalf("manifest missing user.netpilot_test: %+v", e.Xattrs)
+			}
+		}
+	}
+	if !matched {
+		t.Fatalf("clients.conf entry not found in metadata.json")
 	}
 
 	// Also verify metadata preserved on SUCCESSFUL Wizard apply (not just rollback).

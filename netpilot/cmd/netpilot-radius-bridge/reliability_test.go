@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,7 +15,7 @@ import (
 )
 
 func TestWizardPackageFailureLifecycle(t *testing.T) {
-	t.Run("failure_before_any_install_reports_no_side_effects", func(t *testing.T) {
+	t.Run("failure_before_any_install_reports_no_observed_changes_conservatively", func(t *testing.T) {
 		radDir := t.TempDir()
 		userClients := "client custom_ap {\n\tipaddr = 198.18.10.5\n\tsecret = ap-placeholder\n}\n"
 		if err := os.WriteFile(filepath.Join(radDir, "clients.conf"), []byte(userClients), 0640); err != nil {
@@ -38,21 +40,31 @@ func TestWizardPackageFailureLifecycle(t *testing.T) {
 		if rep.Success || rep.ConfigFixed {
 			t.Fatalf("expected failure, got %+v", rep)
 		}
-		if rep.PackageStatus != "failed_no_side_effects" {
-			t.Fatalf("PackageStatus = %q, want failed_no_side_effects", rep.PackageStatus)
+		if rep.PackageStatus != "failed_no_observed_changes" {
+			t.Fatalf("PackageStatus = %q, want failed_no_observed_changes", rep.PackageStatus)
 		}
-		// Ensure package-update failure was recorded, not silently ignored.
-		foundUpdateFail := false
+		if rep.FullRollback || rep.RolledBack {
+			t.Fatalf("failed package update/install must NEVER report FullRollback=true, got %+v", rep)
+		}
+		if len(rep.IrreversibleOps) == 0 || len(rep.UncertainOps) == 0 {
+			t.Fatalf("expected irreversible and uncertain ops recorded: irrev=%v uncertain=%v", rep.IrreversibleOps, rep.UncertainOps)
+		}
+		// Ensure failed package-update is recorded as unknown and non-reversible.
+		foundUpdateUnknown := false
+		foundPkgUnknown := false
 		for _, j := range rep.Journal {
-			if j.Step == "package-update" && j.Status == "failed" {
-				foundUpdateFail = true
+			if j.Step == "package-update" && j.Status == "unknown" && !j.Reversible {
+				foundUpdateUnknown = true
+			}
+			if j.Step == "package" && j.Status == "unknown" && !j.Reversible {
+				foundPkgUnknown = true
 			}
 			if strings.Contains(j.Target, "del") || strings.Contains(j.Target, "remove") {
 				t.Fatalf("unexpected auto-uninstall journal entry: %+v", j)
 			}
 		}
-		if !foundUpdateFail {
-			t.Fatalf("expected package-update failure recorded in journal: %+v", rep.Journal)
+		if !foundUpdateUnknown || !foundPkgUnknown {
+			t.Fatalf("expected unknown/non-reversible package-update & package entries: %+v", rep.Journal)
 		}
 		// Original user file must remain byte-for-byte intact.
 		got, err := os.ReadFile(filepath.Join(radDir, "clients.conf"))
@@ -63,6 +75,110 @@ func TestWizardPackageFailureLifecycle(t *testing.T) {
 			if strings.Contains(c, " del ") || strings.Contains(c, " remove ") {
 				t.Fatalf("wizard must never auto-uninstall packages: %s", c)
 			}
+		}
+	})
+
+	t.Run("successful_update_then_failed_install_blocks_full_rollback", func(t *testing.T) {
+		radDir := t.TempDir()
+		rep := RunWizard(WizardOptions{
+			RadDir:         radDir,
+			Backend:        "files",
+			InstallMissing: true,
+			Apply:          true,
+			Secret:         "strong-test-secret-1011",
+			LookPathFn:     func(string) (string, error) { return "", errors.New("not found") },
+			ExecFn: func(name string, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "update" {
+					return []byte("updated index"), nil
+				}
+				return []byte("install failed"), errors.New("exit 1")
+			},
+		})
+		if rep.Success || rep.FullRollback || rep.RolledBack {
+			t.Fatalf("expected FullRollback=false after successful package update, got %+v", rep)
+		}
+		if rep.PackageStatus != "failed_no_observed_changes" {
+			t.Fatalf("PackageStatus = %q, want failed_no_observed_changes", rep.PackageStatus)
+		}
+		foundUpdateIrrev := false
+		for _, j := range rep.Journal {
+			if j.Step == "package-update" && j.Status == "ok" && !j.Reversible {
+				foundUpdateIrrev = true
+			}
+		}
+		if !foundUpdateIrrev {
+			t.Fatalf("expected package-update ok & Reversible=false: %+v", rep.Journal)
+		}
+		foundInIrrev := false
+		for _, s := range rep.IrreversibleOps {
+			if strings.Contains(s, "package-update") {
+				foundInIrrev = true
+			}
+		}
+		if !foundInIrrev {
+			t.Fatalf("expected package-update in IrreversibleOps, got %v", rep.IrreversibleOps)
+		}
+	})
+
+	t.Run("same_size_file_content_modification_detected_as_partial", func(t *testing.T) {
+		radDir := t.TempDir()
+		target := filepath.Join(radDir, "clients.conf")
+		if err := os.WriteFile(target, []byte("client aaa {\n\tipaddr = 198.18.1.1\n}\n"), 0640); err != nil {
+			t.Fatal(err)
+		}
+		rep := RunWizard(WizardOptions{
+			RadDir:         radDir,
+			Backend:        "files",
+			InstallMissing: true,
+			Apply:          true,
+			Secret:         "strong-test-secret-1012",
+			LookPathFn:     func(string) (string, error) { return "", errors.New("not found") },
+			ExecFn: func(name string, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "update" {
+					return []byte("ok"), nil
+				}
+				// Modify content with IDENTICAL length and permissions!
+				_ = os.WriteFile(target, []byte("client bbb {\n\tipaddr = 198.18.1.2\n}\n"), 0640)
+				return []byte("postinst failed"), errors.New("exit 1")
+			},
+		})
+		if rep.PackageStatus != "partial" || rep.FullRollback || rep.RolledBack {
+			t.Fatalf("expected same-size content edit detected as partial & non-full rollback, got %+v", rep)
+		}
+		// Original user clients.conf restored byte-for-byte from pre-install snapshot.
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "client aaa {\n\tipaddr = 198.18.1.1\n}\n" {
+			t.Fatalf("expected original user clients.conf restored, err=%v got=%q", err, string(got))
+		}
+	})
+
+	t.Run("file_modified_outside_four_backed_up_paths_detected_as_partial", func(t *testing.T) {
+		radDir := t.TempDir()
+		extraPath := filepath.Join(radDir, "mods-enabled", "custom-extra")
+		if err := os.MkdirAll(filepath.Dir(extraPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(extraPath, []byte("orig"), 0640); err != nil {
+			t.Fatal(err)
+		}
+		rep := RunWizard(WizardOptions{
+			RadDir:         radDir,
+			Backend:        "files",
+			InstallMissing: true,
+			Apply:          true,
+			Secret:         "strong-test-secret-1013",
+			LookPathFn:     func(string) (string, error) { return "", errors.New("not found") },
+			ExecFn: func(name string, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "update" {
+					return []byte("ok"), nil
+				}
+				// Modify file outside the 4 backed-up target paths (same size!).
+				_ = os.WriteFile(extraPath, []byte("edit"), 0640)
+				return []byte("script failed"), errors.New("exit 1")
+			},
+		})
+		if rep.PackageStatus != "partial" || rep.FullRollback || rep.RolledBack {
+			t.Fatalf("expected outside-target edit detected as partial & non-full rollback, got %+v", rep)
 		}
 	})
 
@@ -111,8 +227,8 @@ func TestWizardPackageFailureLifecycle(t *testing.T) {
 		}
 		// Package-created defaults preserved (NOT deleted).
 		for p, want := range map[string]string{
-			filepath.Join(radDir, "dictionary"):                       dictDefault,
-			filepath.Join(radDir, "sites-enabled", "default"):         siteDefault,
+			filepath.Join(radDir, "dictionary"):                        dictDefault,
+			filepath.Join(radDir, "sites-enabled", "default"):          siteDefault,
 			filepath.Join(radDir, "mods-config", "files", "authorize"): authDefault,
 		} {
 			got, err := os.ReadFile(p)
@@ -490,5 +606,195 @@ func TestFilePermissionsPreservedOnAtomicWrite(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0640 {
 		t.Fatalf("permission bits lost: got %#o want 0640", fi.Mode().Perm())
+	}
+}
+
+func TestWizardSQLInitAndUsersStatusIndependence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sqlite3 PATH stub uses POSIX sh")
+	}
+	fakeBin := t.TempDir()
+	stub := filepath.Join(fakeBin, "sqlite3")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	makeSchema := func(t *testing.T) string {
+		p := filepath.Join(t.TempDir(), "schema.sql")
+		if err := os.WriteFile(p, []byte("CREATE TABLE radcheck (id INTEGER PRIMARY KEY);\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	users := []db.User{{Username: "alice", Password: "pw1", Enabled: true}}
+
+	t.Run("sql_init_ok_and_users_confirmed_rollback_never_implies_schema_rolled_back", func(t *testing.T) {
+		radDir := t.TempDir()
+		dbFile := filepath.Join(t.TempDir(), "radius.db")
+		_ = os.WriteFile(dbFile, []byte("stub"), 0600)
+		schemaFile := makeSchema(t)
+		stdinCalls := 0
+		rep := RunWizard(WizardOptions{
+			RadDir:         radDir,
+			Backend:        "sqlite",
+			SQLInit:        true,
+			ImportUsersSQL: true,
+			DBName:         dbFile,
+			SchemaFile:     schemaFile,
+			Users:          users,
+			Apply:          true,
+			Secret:         "strong-sql-status-secret-01",
+			LookPathFn:     func(string) (string, error) { return "", errors.New("not found") },
+			ExecFn: func(name string, args ...string) ([]byte, error) {
+				if len(args) > 0 && strings.Contains(strings.Join(args, " "), "sqlite_master") {
+					return []byte(""), nil
+				}
+				return []byte("existing\tReply-Message\t:=\tKeep\n"), nil
+			},
+			ExecStdinFn: func(name string, args []string, stdin string) ([]byte, error) {
+				stdinCalls++
+				if stdinCalls == 1 {
+					return []byte("schema ok"), nil // sql-init succeeds
+				}
+				return []byte("constraint error"), errors.New("exit 1") // sql-users fails & rolls back
+			},
+		})
+		if rep.Success || rep.FullRollback || rep.RolledBack {
+			t.Fatalf("expected non-full rollback because schema remains applied: %+v", rep)
+		}
+		if rep.SQLInitStatus != "ok" || rep.SQLUsersStatus != "confirmed_rollback" || rep.SQLStatus != "partial" {
+			t.Fatalf("unexpected SQL statuses: init=%q users=%q agg=%q", rep.SQLInitStatus, rep.SQLUsersStatus, rep.SQLStatus)
+		}
+		foundSchemaNote := false
+		for _, j := range rep.Journal {
+			if j.Step == "sql-users" && strings.Contains(j.Detail, "schema initialization remains applied") {
+				foundSchemaNote = true
+			}
+		}
+		if !foundSchemaNote {
+			t.Fatalf("expected explicit schema-remains-applied note in sql-users journal: %+v", rep.Journal)
+		}
+	})
+
+	t.Run("sql_init_partial_failure", func(t *testing.T) {
+		radDir := t.TempDir()
+		dbFile := filepath.Join(t.TempDir(), "radius.db")
+		_ = os.WriteFile(dbFile, []byte("stub"), 0600)
+		schemaFile := makeSchema(t)
+		rep := RunWizard(WizardOptions{
+			RadDir:     radDir,
+			Backend:    "sqlite",
+			SQLInit:    true,
+			DBName:     dbFile,
+			SchemaFile: schemaFile,
+			Apply:      true,
+			Secret:     "strong-sql-status-secret-02",
+			LookPathFn: func(string) (string, error) { return "", errors.New("not found") },
+			ExecFn:     func(name string, args ...string) ([]byte, error) { return []byte(""), nil },
+			ExecStdinFn: func(name string, args []string, stdin string) ([]byte, error) {
+				return []byte("DDL syntax error"), errors.New("exit 1")
+			},
+		})
+		if rep.SQLInitStatus != "partial" || rep.SQLUsersStatus != "" || rep.SQLStatus != "partial" {
+			t.Fatalf("unexpected SQL statuses for partial sql-init: init=%q users=%q agg=%q", rep.SQLInitStatus, rep.SQLUsersStatus, rep.SQLStatus)
+		}
+		if rep.FullRollback || rep.RolledBack {
+			t.Fatalf("partial sql-init must prevent FullRollback=true: %+v", rep)
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		afterMode  string
+		wantUsers  string
+		wantFullRB bool
+	}{
+		{"users_only_confirmed_rollback", "same", "confirmed_rollback", true},
+		{"users_only_partial", "diff", "partial", false},
+		{"users_only_unknown", "err", "unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			radDir := t.TempDir()
+			dbFile := filepath.Join(t.TempDir(), "radius.db")
+			_ = os.WriteFile(dbFile, []byte("stub"), 0600)
+			afterExec := false
+			rep := RunWizard(WizardOptions{
+				RadDir:         radDir,
+				Backend:        "sqlite",
+				ImportUsersSQL: true,
+				DBName:         dbFile,
+				Users:          users,
+				Apply:          true,
+				Secret:         "strong-sql-status-secret-03",
+				LookPathFn:     func(string) (string, error) { return "", errors.New("not found") },
+				ExecFn: func(name string, args ...string) ([]byte, error) {
+					if !afterExec || tc.afterMode == "same" {
+						return []byte("existing\tReply-Message\t:=\tKeep\n"), nil
+					}
+					if tc.afterMode == "diff" {
+						return []byte("existing\tReply-Message\t:=\tKeep\nalice\tCleartext-Password\t:=\tpw1\n"), nil
+					}
+					return []byte("db unreachable"), errors.New("exit 1")
+				},
+				ExecStdinFn: func(name string, args []string, stdin string) ([]byte, error) {
+					afterExec = true
+					return []byte("import error"), errors.New("exit 1")
+				},
+			})
+			if rep.SQLInitStatus != "" || rep.SQLUsersStatus != tc.wantUsers || rep.SQLStatus != tc.wantUsers {
+				t.Fatalf("unexpected SQL statuses: init=%q users=%q agg=%q want=%q", rep.SQLInitStatus, rep.SQLUsersStatus, rep.SQLStatus, tc.wantUsers)
+			}
+			if rep.FullRollback != tc.wantFullRB {
+				t.Fatalf("FullRollback=%v want %v (report=%+v)", rep.FullRollback, tc.wantFullRB, rep)
+			}
+		})
+	}
+}
+
+func TestBackupManifestPersistence(t *testing.T) {
+	radDir := t.TempDir()
+	clientsPath := filepath.Join(radDir, "clients.conf")
+	if err := os.WriteFile(clientsPath, []byte("client test_nas {\n\tipaddr = 198.18.2.2\n}\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	backupDir := filepath.Join(radDir, ".netpilot-wizard-backup-manifest-test")
+	if _, err := captureFileBackups(radDir, backupDir, []string{clientsPath}); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(backupDir, "metadata.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read metadata.json: %v", err)
+	}
+	var entries []struct {
+		OrigPath   string      `json:"orig_path"`
+		BackupPath string      `json:"backup_path"`
+		Existed    bool        `json:"existed"`
+		Mode       os.FileMode `json:"mode"`
+		Xattrs     []struct {
+			Name        string `json:"name"`
+			ValueBase64 string `json:"value_base64"`
+		} `json:"xattrs"`
+	}
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("unmarshal metadata.json: %v", err)
+	}
+	if len(entries) != 1 || !entries[0].Existed || entries[0].OrigPath != clientsPath {
+		t.Fatalf("unexpected manifest entries: %+v", entries)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(backupDir); err != nil || fi.Mode().Perm() != 0700 {
+			t.Fatalf("backup dir perm = %#o err=%v, want 0700", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Stat(manifestPath); err != nil || fi.Mode().Perm() != 0600 {
+			t.Fatalf("manifest perm = %#o err=%v, want 0600", fi.Mode().Perm(), err)
+		}
+	}
+	// Ensure base64 encoding round-trip helper stays referenced on all platforms.
+	sample := []byte{0x00, 0x01, 0xfe, 0xff}
+	dec, err := base64.StdEncoding.DecodeString(base64.StdEncoding.EncodeToString(sample))
+	if err != nil || !bytes.Equal(dec, sample) {
+		t.Fatalf("base64 round-trip failed: err=%v dec=%v", err, dec)
 	}
 }

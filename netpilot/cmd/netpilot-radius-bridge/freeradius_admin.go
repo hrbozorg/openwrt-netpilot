@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -112,8 +113,10 @@ type WizardReport struct {
 	ValidationOK      bool           `json:"validation_ok"`
 	ValidationSkipped bool           `json:"validation_skipped"`
 	ValidationStatus  string         `json:"validation_status,omitempty"` // passed, failed, skipped
-	PackageStatus     string         `json:"package_status,omitempty"`    // not_needed, ok, failed_no_side_effects, partial, unknown
-	SQLStatus         string         `json:"sql_status,omitempty"`        // ok, confirmed_rollback, confirmed_no_writes, partial, unknown
+	PackageStatus     string         `json:"package_status,omitempty"`    // not_needed, ok, partial, failed_no_observed_changes, unknown
+	SQLInitStatus     string         `json:"sql_init_status,omitempty"`   // ok, partial
+	SQLUsersStatus    string         `json:"sql_users_status,omitempty"`  // ok, confirmed_rollback, confirmed_no_writes, partial, unknown
+	SQLStatus         string         `json:"sql_status,omitempty"`        // conservative aggregate; never implies schema rollback when SQLInit ran
 	ServiceReady      bool           `json:"service_ready"`
 	FilesRolledBack   bool           `json:"files_rolled_back"`
 	FullRollback      bool           `json:"full_rollback"`
@@ -976,6 +979,13 @@ func snapshotDirEntries(root string) (map[string]string, error) {
 			if tgt, lErr := os.Readlink(p); lErr == nil {
 				desc += " link=" + tgt
 			}
+		} else if fi.Mode().IsRegular() {
+			data, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			sum := sha256.Sum256(data)
+			desc += " sha256=" + hex.EncodeToString(sum[:])
 		}
 		entries[rel] = desc
 		return nil
@@ -1013,18 +1023,23 @@ func captureFileBackups(radDir string, backupDir string, targets []string) ([]fi
 		return nil, fmt.Errorf("create backup dir %s: %w", backupDir, err)
 	}
 	backups := make([]fileBackup, 0, len(targets))
+	type manifestXattr struct {
+		Name        string `json:"name"`
+		ValueBase64 string `json:"value_base64"`
+	}
 	type manifestEntry struct {
-		OrigPath     string      `json:"orig_path"`
-		BackupPath   string      `json:"backup_path,omitempty"`
-		Existed      bool        `json:"existed"`
-		IsSymlink    bool        `json:"is_symlink,omitempty"`
-		LinkTarget   string      `json:"link_target,omitempty"`
-		ResolvedPath string      `json:"resolved_path,omitempty"`
-		Mode         os.FileMode `json:"mode"`
-		HasOwner     bool        `json:"has_owner,omitempty"`
-		UID          int         `json:"uid,omitempty"`
-		GID          int         `json:"gid,omitempty"`
-		HasXattrs    bool        `json:"has_xattrs,omitempty"`
+		OrigPath     string          `json:"orig_path"`
+		BackupPath   string          `json:"backup_path,omitempty"`
+		Existed      bool            `json:"existed"`
+		IsSymlink    bool            `json:"is_symlink,omitempty"`
+		LinkTarget   string          `json:"link_target,omitempty"`
+		ResolvedPath string          `json:"resolved_path,omitempty"`
+		Mode         os.FileMode     `json:"mode"`
+		HasOwner     bool            `json:"has_owner,omitempty"`
+		UID          int             `json:"uid,omitempty"`
+		GID          int             `json:"gid,omitempty"`
+		HasXattrs    bool            `json:"has_xattrs,omitempty"`
+		Xattrs       []manifestXattr `json:"xattrs,omitempty"`
 	}
 	manifest := make([]manifestEntry, 0, len(targets))
 
@@ -1054,6 +1069,16 @@ func captureFileBackups(radDir string, backupDir string, targets []string) ([]fi
 			fb.backupPath = bp
 		}
 		backups = append(backups, fb)
+		var xattrs []manifestXattr
+		if len(fb.meta.Xattrs) > 0 {
+			xattrs = make([]manifestXattr, 0, len(fb.meta.Xattrs))
+			for _, xa := range fb.meta.Xattrs {
+				xattrs = append(xattrs, manifestXattr{
+					Name:        xa.Name,
+					ValueBase64: base64.StdEncoding.EncodeToString(xa.Value),
+				})
+			}
+		}
 		manifest = append(manifest, manifestEntry{
 			OrigPath:     fb.origPath,
 			BackupPath:   fb.backupPath,
@@ -1066,6 +1091,7 @@ func captureFileBackups(radDir string, backupDir string, targets []string) ([]fi
 			UID:          fb.meta.UID,
 			GID:          fb.meta.GID,
 			HasXattrs:    fb.meta.HasXattrs,
+			Xattrs:       xattrs,
 		})
 	}
 	if raw, mErr := json.MarshalIndent(manifest, "", "  "); mErr == nil {
@@ -1247,16 +1273,20 @@ func RunWizard(opts WizardOptions) WizardReport {
 			preDeps := installedDepSet(report.Dependencies)
 			preDirSnap, preDirErr := snapshotDirEntries(radDir)
 
-			// Inspect and record package-manager index update result instead of ignoring it silently.
+			// Package-manager index/cache updates mutate state outside the file rollback boundary.
+			// Treat both succeeded and failed updates conservatively as non-reversible.
 			if uOut, uErr := opts.execCmd(pkgMgr, "update"); uErr != nil {
 				report.Journal = append(report.Journal, JournalEntry{
-					Step: "package-update", Target: pkgMgr + " update", Status: "failed",
-					Detail: strings.TrimSpace(string(uOut)), Reversible: false,
+					Step: "package-update", Target: pkgMgr + " update", Status: "unknown",
+					Detail:     fmt.Sprintf("index update failed; partial cache/index changes cannot be excluded: %s", strings.TrimSpace(string(uOut))),
+					Reversible: false,
 				})
-				report.Messages = append(report.Messages, fmt.Sprintf("Warning: '%s update' failed (%v): %s", pkgMgr, uErr, strings.TrimSpace(string(uOut))))
+				report.Messages = append(report.Messages, fmt.Sprintf("Warning: '%s update' failed (%v): %s (partial index/cache changes cannot be excluded)", pkgMgr, uErr, strings.TrimSpace(string(uOut))))
 			} else {
 				report.Journal = append(report.Journal, JournalEntry{
-					Step: "package-update", Target: pkgMgr + " update", Status: "ok", Reversible: true,
+					Step: "package-update", Target: pkgMgr + " update", Status: "ok",
+					Detail:     "package index/cache updated (not auto-restored on rollback)",
+					Reversible: false,
 				})
 			}
 
@@ -1333,9 +1363,11 @@ func RunWizard(opts WizardOptions) WizardReport {
 					report.Journal[pkgIdx].Status = "partial"
 					report.Journal[pkgIdx].Detail = fmt.Sprintf("partial installation side effects detected (newly_installed=%v created_defaults=%d dir_changed=%v): %s", newlyInstalled, createdDefaults, dirChanged, detail)
 				default:
-					report.PackageStatus = "failed_no_side_effects"
-					report.Journal[pkgIdx].Status = "failed"
-					report.Journal[pkgIdx].Detail = fmt.Sprintf("failed with no observed package or %s side effects: %s", radDir, detail)
+					// Do NOT claim zero system side effects: package maintainer scripts and package-manager
+					// state may affect paths outside radDir and outside monitored dependency probes.
+					report.PackageStatus = "failed_no_observed_changes"
+					report.Journal[pkgIdx].Status = "unknown"
+					report.Journal[pkgIdx].Detail = fmt.Sprintf("no observed changes in monitored dependencies or %s (content/metadata/symlink), but package-manager/system side effects outside monitored targets cannot be ruled out: %s", radDir, detail)
 				}
 				return rollback(fmt.Sprintf("%s %s %v failed (%s): %v", pkgMgr, verb, missing, report.PackageStatus, pErr))
 			}
@@ -1363,10 +1395,28 @@ func RunWizard(opts WizardOptions) WizardReport {
 	})
 	report.Messages = append(report.Messages, fmt.Sprintf("Updated fenced NetPilot blocks in %s (backend=%s)", radDir, backend))
 
+	updateAggregateSQLStatus := func() {
+		switch {
+		case report.SQLInitStatus == "" && report.SQLUsersStatus == "":
+			report.SQLStatus = ""
+		case report.SQLInitStatus == "":
+			report.SQLStatus = report.SQLUsersStatus
+		case report.SQLUsersStatus == "":
+			report.SQLStatus = report.SQLInitStatus
+		case report.SQLInitStatus == "ok" && report.SQLUsersStatus == "ok":
+			report.SQLStatus = "ok"
+		default:
+			// Never let SQL user import status (e.g. confirmed_rollback) imply that
+			// SQL schema initialization was rolled back or unchanged.
+			report.SQLStatus = "partial"
+		}
+	}
+
 	// 3. Optional SQL schema initialization (explicitly selected inside Wizard only).
 	if opts.SQLInit {
 		if err := applyWizardSQLInit(opts); err != nil {
-			report.SQLStatus = "partial"
+			report.SQLInitStatus = "partial"
+			updateAggregateSQLStatus()
 			report.Journal = append(report.Journal, JournalEntry{
 				Step: "sql-schema", Target: opts.DBName, Status: "partial",
 				Detail:     "non-transactional schema import failed; partial database changes may remain: " + err.Error(),
@@ -1374,7 +1424,8 @@ func RunWizard(opts WizardOptions) WizardReport {
 			})
 			return rollback(fmt.Sprintf("SQL schema init failed (partial database changes may remain): %v", err))
 		}
-		report.SQLStatus = "ok"
+		report.SQLInitStatus = "ok"
+		updateAggregateSQLStatus()
 		report.Journal = append(report.Journal, JournalEntry{
 			Step: "sql-schema", Target: opts.DBName, Status: "ok", Reversible: false,
 		})
@@ -1384,28 +1435,36 @@ func RunWizard(opts WizardOptions) WizardReport {
 	// 4. Optional one-time SQL user import (explicitly selected inside Wizard only).
 	if opts.ImportUsersSQL {
 		res := applyWizardSQLUsers(opts)
-		report.SQLStatus = res.Outcome
+		report.SQLUsersStatus = res.Outcome
+		updateAggregateSQLStatus()
 		if res.Err != nil {
 			status := "unknown"
 			detail := res.Err.Error()
 			switch res.Outcome {
 			case "confirmed_no_writes":
 				status = "failed"
-				detail = "confirmed no writes before SQL import: " + detail
+				detail = "confirmed no writes to radcheck/radreply before SQL user import: " + detail
 			case "confirmed_rollback":
 				status = "failed"
-				detail = "confirmed transactional rollback (database unchanged): " + detail
+				detail = "confirmed transactional rollback of radcheck/radreply (user tables unchanged): " + detail
 			case "partial":
 				status = "partial"
-				detail = "partial SQL writes detected; manual database review required: " + detail
+				detail = "partial SQL user writes detected in radcheck/radreply; manual database review required: " + detail
 			default:
 				status = "unknown"
-				detail = "SQL outcome could not be verified; database changes may remain: " + detail
+				detail = "SQL user import outcome could not be verified; database changes may remain: " + detail
+			}
+			if report.SQLInitStatus == "ok" {
+				detail = "SQL schema initialization remains applied (NOT rolled back); " + detail
 			}
 			report.Journal = append(report.Journal, JournalEntry{
 				Step: "sql-users", Target: opts.DBName, Status: status, Detail: detail, Reversible: false,
 			})
-			return rollback(fmt.Sprintf("SQL user import failed (%s): %v", res.Outcome, res.Err))
+			msg := fmt.Sprintf("SQL user import failed (sql_users_status=%s): %v", res.Outcome, res.Err)
+			if report.SQLInitStatus == "ok" {
+				msg = fmt.Sprintf("SQL schema init remains applied; %s", msg)
+			}
+			return rollback(msg)
 		}
 		report.Journal = append(report.Journal, JournalEntry{
 			Step: "sql-users", Target: opts.DBName, Status: "ok",

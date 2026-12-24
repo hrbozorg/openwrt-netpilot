@@ -70,11 +70,14 @@ type Server struct {
 	challenges           challengeStore
 	events               eventLog
 	outboxLifeMu         sync.Mutex
+	deferredFlushMu      sync.Mutex
 	outboxIdle           *sync.Cond
 	outboxActive         int
 	outboxDraining       bool
 	outboxInitErr        string
 	deferredAcct         []radius.AccountingEvent
+	deferredDropped      int64
+	deferredEnqueueFn    func(*radius.AccountingOutbox, radius.AccountingEvent) (bool, error)
 }
 
 func NewServer(store *db.Store, ifaces []string, secret, certDir string) *Server {
