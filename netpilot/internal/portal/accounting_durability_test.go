@@ -432,3 +432,177 @@ func containsSubstr(s, sub string) bool {
 	}
 	return false
 }
+
+func TestDeferredDroppedCountsEvictionAndRejectionAndAPI(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "dropped.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := NewServer(store, []string{"br-lan"}, "strong-secret-0006", t.TempDir())
+	srv.Mode = "captive_portal"
+	srv.RadiusMode = "external"
+	srv.DisableAuth = true
+
+	// Make Outbox unavailable so /api/radius/outbox returns 503 with deferred_dropped.
+	if err := os.MkdirAll(filepath.Join(store.Dir(), "accounting-outbox.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill queue with 255 Start events + 1 Interim-Update.
+	for i := 0; i < maxDeferredAcctEvents-1; i++ {
+		if err := srv.deferAccountingEvent(radius.AccountingEvent{
+			ID: "st-" + jsonInt(i), SessionID: "sid-" + jsonInt(i), StatusType: "Start",
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := srv.deferAccountingEvent(radius.AccountingEvent{
+		ID: "iu-evict", SessionID: "sid-iu", StatusType: "Interim-Update",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if srv.deferredAcctDropped() != 0 {
+		t.Fatalf("expected 0 dropped before overflow, got %d", srv.deferredAcctDropped())
+	}
+
+	// 1. Incoming Start evicts the Interim-Update -> Start accepted, deferred_dropped becomes 1.
+	if err := srv.deferAccountingEvent(radius.AccountingEvent{
+		ID: "st-accept", SessionID: "sid-accept", StatusType: "Start",
+	}, nil); err != nil {
+		t.Fatalf("expected incoming Start to be accepted by evicting Interim-Update, got %v", err)
+	}
+	if got := srv.deferredAcctDropped(); got != 1 {
+		t.Fatalf("expected deferredDropped=1 after eviction, got %d", got)
+	}
+	if got := srv.deferredAcctCount(); got != maxDeferredAcctEvents {
+		t.Fatalf("expected queue still full (%d), got %d", maxDeferredAcctEvents, got)
+	}
+
+	// 2. Now no Interim-Update exists -> next incoming Start is rejected, deferred_dropped becomes 2.
+	if err := srv.deferAccountingEvent(radius.AccountingEvent{
+		ID: "st-reject", SessionID: "sid-reject", StatusType: "Start",
+	}, nil); err == nil {
+		t.Fatal("expected rejection when queue is full with no evictable Interim-Update")
+	}
+	if got := srv.deferredAcctDropped(); got != 2 {
+		t.Fatalf("expected deferredDropped=2 after rejection, got %d", got)
+	}
+
+	// 3. GET /api/radius/outbox (503) reports deferred_dropped=2.
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/radius/outbox", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rec.Code)
+	}
+	var degraded struct {
+		Available       bool  `json:"available"`
+		DeferredCount   int   `json:"deferred_count"`
+		DeferredDropped int64 `json:"deferred_dropped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &degraded); err != nil {
+		t.Fatal(err)
+	}
+	if degraded.Available || degraded.DeferredCount != maxDeferredAcctEvents || degraded.DeferredDropped != 2 {
+		t.Fatalf("unexpected 503 outbox status: %+v", degraded)
+	}
+
+	// 4. Concurrent flush + enqueue preserves exact deferred_dropped and delivers all queued events.
+	if err := os.RemoveAll(filepath.Join(store.Dir(), "accounting-outbox.json")); err != nil {
+		t.Fatal(err)
+	}
+	ob := srv.ensureOutbox()
+	if ob == nil {
+		t.Fatal("expected outbox recovery")
+	}
+	var wg sync.WaitGroup
+	flushed := atomic.Int64{}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			flushed.Add(int64(srv.flushDeferredAccounting(ob)))
+		}()
+	}
+	wg.Wait()
+	if int(flushed.Load()) != maxDeferredAcctEvents {
+		t.Fatalf("expected %d flushed, got %d", maxDeferredAcctEvents, flushed.Load())
+	}
+
+	// 5. GET /api/radius/outbox (200) still reports deferred_dropped=2.
+	rec2 := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/radius/outbox", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec2.Code)
+	}
+	var healthy struct {
+		Available       bool  `json:"available"`
+		DeferredDropped int64 `json:"deferred_dropped"`
+		PendingCount    int   `json:"pending_count"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &healthy); err != nil {
+		t.Fatal(err)
+	}
+	if !healthy.Available || healthy.DeferredDropped != 2 || healthy.PendingCount != maxDeferredAcctEvents {
+		t.Fatalf("unexpected 200 outbox status: %+v", healthy)
+	}
+}
+
+func BenchmarkFlushDeferredAccounting(b *testing.B) {
+	b.Run("batch_enqueue", func(b *testing.B) {
+		for n := 0; n < b.N; n++ {
+			b.StopTimer()
+			store, err := db.Open(filepath.Join(b.TempDir(), "bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			srv := NewServer(store, []string{"br-lan"}, "bench-secret-0001", b.TempDir())
+			ob, err := radius.NewAccountingOutbox(store.Dir(), 512)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := 0; i < maxDeferredAcctEvents; i++ {
+				_ = srv.deferAccountingEvent(radius.AccountingEvent{
+					ID: "b-" + jsonInt(i), SessionID: "s-" + jsonInt(i), StatusType: "Start", EventTime: int64(i + 1),
+				}, nil)
+			}
+			b.StartTimer()
+			if got := srv.flushDeferredAccounting(ob); got != maxDeferredAcctEvents {
+				b.Fatalf("flushed %d want %d", got, maxDeferredAcctEvents)
+			}
+			b.StopTimer()
+			_ = store.Close()
+		}
+	})
+
+	b.Run("single_enqueue_loop", func(b *testing.B) {
+		for n := 0; n < b.N; n++ {
+			b.StopTimer()
+			store, err := db.Open(filepath.Join(b.TempDir(), "bench-single.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			srv := NewServer(store, []string{"br-lan"}, "bench-secret-0002", b.TempDir())
+			ob, err := radius.NewAccountingOutbox(store.Dir(), 512)
+			if err != nil {
+				b.Fatal(err)
+			}
+			srv.deferredEnqueueFn = func(target *radius.AccountingOutbox, ev radius.AccountingEvent) (bool, error) {
+				_, e := target.Enqueue(ev)
+				return e == nil, e
+			}
+			for i := 0; i < maxDeferredAcctEvents; i++ {
+				_ = srv.deferAccountingEvent(radius.AccountingEvent{
+					ID: "s-" + jsonInt(i), SessionID: "s-" + jsonInt(i), StatusType: "Start", EventTime: int64(i + 1),
+				}, nil)
+			}
+			b.StartTimer()
+			if got := srv.flushDeferredAccounting(ob); got != maxDeferredAcctEvents {
+				b.Fatalf("flushed %d want %d", got, maxDeferredAcctEvents)
+			}
+			b.StopTimer()
+			_ = store.Close()
+		}
+	})
+}

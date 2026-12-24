@@ -108,7 +108,12 @@ func (s *Server) deferAccountingEvent(ev radius.AccountingEvent, cause error) er
 		evicted := false
 		for i := 0; i < len(s.deferredAcct); i++ {
 			if s.deferredAcct[i].StatusType == "Interim-Update" {
+				evictedEv := s.deferredAcct[i]
 				s.deferredAcct = append(s.deferredAcct[:i], s.deferredAcct[i+1:]...)
+				s.deferredDropped++
+				log.Printf("netpilot radius acct: WARN deferred in-memory queue full (%d/%d, total_dropped=%d); evicted %s sid=%s to accept %s sid=%s",
+					maxDeferredAcctEvents, maxDeferredAcctEvents, s.deferredDropped,
+					evictedEv.StatusType, evictedEv.SessionID, ev.StatusType, ev.SessionID)
 				evicted = true
 				break
 			}
@@ -168,24 +173,36 @@ func (s *Server) flushDeferredAccounting(ob *radius.AccountingOutbox) int {
 	var flushErr error
 	var failedEv radius.AccountingEvent
 	enqFn := s.deferredEnqueueFn
-	for _, ev := range pending {
-		var err error
-		if enqFn != nil {
-			_, err = enqFn(ob, ev)
-		} else {
-			_, err = ob.Enqueue(ev)
+	if enqFn != nil {
+		for _, ev := range pending {
+			if _, err := enqFn(ob, ev); err != nil {
+				flushErr = err
+				failedEv = ev
+				break
+			}
+			if ev.ID != "" {
+				doneIDs[ev.ID] = true
+			} else {
+				doneNoID = append(doneNoID, ev)
+			}
+			enqueued++
+		}
+	} else {
+		confirmed, err := ob.EnqueueBatch(pending)
+		for _, ev := range confirmed {
+			if ev.ID != "" {
+				doneIDs[ev.ID] = true
+			} else {
+				doneNoID = append(doneNoID, ev)
+			}
+			enqueued++
 		}
 		if err != nil {
 			flushErr = err
-			failedEv = ev
-			break
+			if len(confirmed) < len(pending) {
+				failedEv = pending[len(confirmed)]
+			}
 		}
-		if ev.ID != "" {
-			doneIDs[ev.ID] = true
-		} else {
-			doneNoID = append(doneNoID, ev)
-		}
-		enqueued++
 	}
 
 	s.outboxLifeMu.Lock()

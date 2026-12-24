@@ -51,7 +51,7 @@ This document accurately tracks NetPilot's RADIUS, accounting, dynamic authoriza
 | `Acct-Terminate-Cause` on `Stop` | **Fully implemented and tested** | Sends `Admin-Reset` (6), `Session-Timeout` (5), `Idle-Timeout` (4), `Lost-Carrier` (2). |
 | `Accounting-On` (7) / `Accounting-Off` (8) | **Implemented, not fully tested live** | Opt-in via `radius_acct_on_off='1'`; unit-tested over loopback UDP (`security_test.go`). Live FreeRADIUS SQL verification pending. |
 | `Acct-Interim-Interval` (attr 85) | **Implemented (unit-tested)** | Parsed from `Access-Accept` and applied per session in the enforcer loop. |
-| Outbox diagnostics (`netpilot radius outbox`, `GET /api/radius/outbox`) | **Fully implemented and tested** | Reports `available`, pending count, max capacity, acked/retry/overflow/corrupt counters, `deferred_count`, `deferred_dropped`, `init_error`, timestamps, and last error. Returns HTTP `503` JSON when the Outbox is unavailable (untracked direct UDP fallback is disabled). |
+| Outbox diagnostics (`netpilot radius outbox`, `GET /api/radius/outbox`) | **Fully implemented and tested** | Reports `available`, pending count, max capacity, acked/retry/overflow/corrupt counters, `deferred_count`, `deferred_dropped` (evicted `Interim-Update`s + rejected events), `init_error`, timestamps, and last error. Returns HTTP `503` JSON when the Outbox is unavailable (untracked direct UDP fallback is disabled). |
 
 ### 3. Dynamic Authorization: CoA & Disconnect (RFC 3576 / RFC 5176)
 

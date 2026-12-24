@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -22,67 +23,286 @@ import (
 
 const (
 	httpShutdownTimeout       = 5 * time.Second
+	handlerWaitTimeout        = 5 * time.Second
+	coaShutdownTimeout        = 5 * time.Second
 	accountingShutdownTimeout = 10 * time.Second
 )
 
-type shutdownDeps struct {
-	cancel     func()
-	httpSrv    *http.Server
-	tlsSrv     *http.Server
-	coaSrv     *radius.CoAServer
-	stopEnf    func()
-	shutAcct   func(time.Duration) error
-	acctOff    func()
-	cleanupNet func()
-	closeStore func() error
+// requestTracker tracks active HTTP/HTTPS handlers so shutdown never closes the Store
+// while a request handler is still running. Once Wait begins, draining is permanently true
+// and any racing request receives 503 without invoking the underlying handler.
+type requestTracker struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	active   int
+	draining bool
 }
 
-// runShutdown executes the ordered, deadlock-free daemon teardown across both normal
-// signal shutdown and unexpected listener error paths:
-//  1. Cancel background contexts (signal, Enforcer ctx, CoA listener ctx).
-//  2. Shut down HTTP and TLS servers and close CoA listener so no new requests enter.
-//  3. Stop the Enforcer and wait for any active tick.
-//  4. Permanently close the async Accounting Outbox flush gate and wait for active flushes.
-//  5. Emit synchronous Accounting-Off (safe with closed async flush gate).
-//  6. Restore networking rules and close the Store only after all accounting work completes.
-func runShutdown(d shutdownDeps) {
+func (t *requestTracker) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.mu.Lock()
+		if t.draining {
+			t.mu.Unlock()
+			w.Header().Set("Connection", "close")
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		if t.cond == nil {
+			t.cond = sync.NewCond(&t.mu)
+		}
+		t.active++
+		t.mu.Unlock()
+
+		defer func() {
+			t.mu.Lock()
+			t.active--
+			if t.active == 0 && t.cond != nil {
+				t.cond.Broadcast()
+			}
+			t.mu.Unlock()
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (t *requestTracker) beginDrain() {
+	t.mu.Lock()
+	t.draining = true
+	if t.cond == nil {
+		t.cond = sync.NewCond(&t.mu)
+	}
+	t.mu.Unlock()
+}
+
+func (t *requestTracker) wait(timeout time.Duration) error {
+	t.mu.Lock()
+	t.draining = true
+	if t.cond == nil {
+		t.cond = sync.NewCond(&t.mu)
+	}
+	if t.active == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	t.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		t.mu.Lock()
+		for t.active > 0 {
+			t.cond.Wait()
+		}
+		t.mu.Unlock()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		t.mu.Lock()
+		rem := t.active
+		t.mu.Unlock()
+		return fmt.Errorf("timed out after %s waiting for %d active HTTP/HTTPS handler(s)", timeout, rem)
+	}
+}
+
+type shutdownDeps struct {
+	cancel         func()
+	stopTLSIntake  func() bool // sets shuttingDown under lock; returns true if TLS listener was started
+	httpSrv        *http.Server
+	tlsSrv         *http.Server
+	httpDone       <-chan struct{} // closed when HTTP listener exits (optional)
+	tlsDone        <-chan struct{} // closed when TLS listener exits (if started)
+	waitHandlers   func(time.Duration) error
+	coaSrv         *radius.CoAServer
+	stopCoAIntake  func() error
+	waitCoA        func(time.Duration) error
+	stopEnf        func()
+	shutAcct       func(time.Duration) error
+	acctOff        func()
+	cleanupNet     func()
+	closeStore     func() error
+	httpTimeout    time.Duration
+	handlerTimeout time.Duration
+	coaTimeout     time.Duration
+	acctTimeout    time.Duration
+}
+
+type shutdownReport struct {
+	Clean             bool
+	StoreClosed       bool
+	IncompleteReasons []string
+}
+
+func waitChanTimeout(ch <-chan struct{}, timeout time.Duration, label string) error {
+	if ch == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		<-ch
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("timed out after %s waiting for %s", timeout, label)
+	}
+}
+
+// runShutdown executes the strict, bounded, deadlock-free daemon teardown ordering:
+//  1. Cancel background contexts (signal, Enforcer ctx, CoA ctx).
+//  2. Stop HTTP, TLS, and CoA intake concurrently (including sealing startTLS against races),
+//     attempting forced connection Close() if graceful Shutdown() fails or times out.
+//  3. Wait for HTTP/TLS listener exits and all in-flight HTTP/HTTPS handlers & CoA callbacks.
+//  4. Stop the Enforcer and wait for any active tick.
+//  5. Permanently close the async Accounting Outbox flush gate and wait for active flushes.
+//  6. Emit synchronous Accounting-Off (safe with closed async flush gate).
+//  7. Cleanup networking rules.
+//  8. Close the Store ONLY if all in-flight handlers, CoA callbacks, and accounting flushes
+//     have finished cleanly. If any boundary timed out, report incomplete shutdown honestly
+//     and skip Store.Close() so active goroutines never hit a closed database.
+func runShutdown(d shutdownDeps) shutdownReport {
+	httpTO := d.httpTimeout
+	if httpTO <= 0 {
+		httpTO = httpShutdownTimeout
+	}
+	handlerTO := d.handlerTimeout
+	if handlerTO <= 0 {
+		handlerTO = handlerWaitTimeout
+	}
+	coaTO := d.coaTimeout
+	if coaTO <= 0 {
+		coaTO = coaShutdownTimeout
+	}
+	acctTO := d.acctTimeout
+	if acctTO <= 0 {
+		acctTO = accountingShutdownTimeout
+	}
+
+	var rep shutdownReport
+	addIncomplete := func(reason string) {
+		rep.IncompleteReasons = append(rep.IncompleteReasons, reason)
+		log.Printf("netpilot shutdown INCOMPLETE: %s", reason)
+	}
+
+	// 1. Cancel contexts first.
 	if d.cancel != nil {
 		d.cancel()
 	}
-	shutCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+
+	// 2. Stop intake across TLS startup gate, CoA, HTTP, and HTTPS concurrently.
+	tlsStarted := false
+	if d.stopTLSIntake != nil {
+		tlsStarted = d.stopTLSIntake()
+	}
+	stopCoA := d.stopCoAIntake
+	if stopCoA == nil && d.coaSrv != nil {
+		stopCoA = d.coaSrv.Stop
+	}
+	waitCoA := d.waitCoA
+	if waitCoA == nil && d.coaSrv != nil {
+		waitCoA = d.coaSrv.Wait
+	}
+	if stopCoA != nil {
+		if err := stopCoA(); err != nil {
+			log.Printf("netpilot CoA socket close error: %v", err)
+		}
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), httpTO)
 	defer cancel()
+	var shutWG sync.WaitGroup
 	if d.httpSrv != nil {
-		if err := d.httpSrv.Shutdown(shutCtx); err != nil {
-			log.Printf("netpilot HTTP shutdown error: %v", err)
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			if err := d.httpSrv.Shutdown(shutCtx); err != nil {
+				log.Printf("netpilot HTTP graceful shutdown error (%v); forcing Close()", err)
+				_ = d.httpSrv.Close()
+			}
+		}()
+	}
+	if d.tlsSrv != nil && (tlsStarted || d.stopTLSIntake == nil) {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			if err := d.tlsSrv.Shutdown(shutCtx); err != nil {
+				log.Printf("netpilot HTTPS graceful shutdown error (%v); forcing Close()", err)
+				_ = d.tlsSrv.Close()
+			}
+		}()
+	}
+	shutWG.Wait()
+
+	// 3. Explicitly wait for listener exits and active HTTP/HTTPS handlers & CoA callbacks.
+	if err := waitChanTimeout(d.httpDone, handlerTO, "HTTP listener exit"); err != nil {
+		addIncomplete(err.Error())
+	}
+	if tlsStarted {
+		if err := waitChanTimeout(d.tlsDone, handlerTO, "HTTPS listener exit"); err != nil {
+			addIncomplete(err.Error())
 		}
 	}
-	if d.tlsSrv != nil {
-		if err := d.tlsSrv.Shutdown(shutCtx); err != nil {
-			log.Printf("netpilot HTTPS shutdown error: %v", err)
+	if d.waitHandlers != nil {
+		if err := d.waitHandlers(handlerTO); err != nil {
+			addIncomplete(err.Error())
 		}
 	}
-	if d.coaSrv != nil {
-		_ = d.coaSrv.Close()
+	if waitCoA != nil {
+		if err := waitCoA(coaTO); err != nil {
+			addIncomplete(err.Error())
+		}
 	}
+
+	// 4. Stop Enforcer and wait for active tick.
 	if d.stopEnf != nil {
 		d.stopEnf()
 	}
+
+	// 5. Permanently close async Accounting flush gate and wait for active flushes.
 	if d.shutAcct != nil {
-		if err := d.shutAcct(accountingShutdownTimeout); err != nil {
-			log.Printf("netpilot accounting shutdown warning: %v", err)
+		if err := d.shutAcct(acctTO); err != nil {
+			addIncomplete(err.Error())
 		}
 	}
+
+	// 6. Emit synchronous Accounting-Off (safe with closed async flush gate).
 	if d.acctOff != nil {
 		d.acctOff()
 	}
+
+	// 7. Restore networking rules.
 	if d.cleanupNet != nil {
 		d.cleanupNet()
 	}
+
+	// 8. Close Store ONLY if all tracked in-flight consumers have exited cleanly.
+	if len(rep.IncompleteReasons) > 0 {
+		log.Printf("netpilot shutdown INCOMPLETE (%d unresolved boundary/ies); skipping Store.Close() to avoid closing store under active handlers/callbacks", len(rep.IncompleteReasons))
+		rep.Clean = false
+		rep.StoreClosed = false
+		return rep
+	}
 	if d.closeStore != nil {
 		if err := d.closeStore(); err != nil {
-			log.Printf("netpilot store close error: %v", err)
+			addIncomplete(fmt.Sprintf("store close error: %v", err))
+			rep.Clean = false
+			rep.StoreClosed = false
+			return rep
 		}
+		rep.StoreClosed = true
 	}
+	rep.Clean = true
+	return rep
 }
 
 func main() {
@@ -151,7 +371,9 @@ func runMain() error {
 	srv.DefaultKillSwitch = *killSwitch
 	srv.ListenPort = uci.ExtractPort(*listen, "8085")
 	srv.TLSListenPort = uci.ExtractPort(*tlsListen, "8443")
-	handler := srv.Routes()
+
+	var tracker requestTracker
+	handler := tracker.wrap(srv.Routes())
 
 	httpSrv := &http.Server{
 		Addr:              *listen,
@@ -168,26 +390,36 @@ func runMain() error {
 		},
 	}
 
-	var tlsOnce sync.Once
 	var tlsMu sync.Mutex
 	var tlsStarted bool
+	var shuttingDown bool
 	tlsDone := make(chan struct{})
+	httpDone := make(chan struct{})
 	startTLS := func() {
 		if !srv.Certs.Status().Present {
 			return
 		}
-		tlsOnce.Do(func() {
-			tlsMu.Lock()
-			tlsStarted = true
+		tlsMu.Lock()
+		if shuttingDown || tlsStarted {
 			tlsMu.Unlock()
-			go func() {
-				defer close(tlsDone)
-				log.Printf("netpilot HTTPS listening on %s", *tlsListen)
-				if err := tlsSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					log.Printf("HTTPS server error: %v", err)
-				}
-			}()
-		})
+			return
+		}
+		tlsStarted = true
+		tlsMu.Unlock()
+		go func() {
+			defer close(tlsDone)
+			log.Printf("netpilot HTTPS listening on %s", *tlsListen)
+			if err := tlsSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("HTTPS server error: %v", err)
+			}
+		}()
+	}
+	stopTLSIntake := func() bool {
+		tlsMu.Lock()
+		shuttingDown = true
+		started := tlsStarted
+		tlsMu.Unlock()
+		return started
 	}
 	srv.OnCertReady = startTLS
 	startTLS()
@@ -209,28 +441,27 @@ func runMain() error {
 		shutOnce.Do(func() {
 			defer close(shutDone)
 			log.Printf("netpilot shutting down cleanly...")
-			runShutdown(shutdownDeps{
-				cancel:     stop,
-				httpSrv:    httpSrv,
-				tlsSrv:     tlsSrv,
-				coaSrv:     coaSrv,
-				stopEnf:    srv.StopEnforcer,
-				shutAcct:   srv.ShutdownAccountingWithTimeout,
-				acctOff:    func() { srv.EmitAccountingOnOff("Accounting-Off", 6) }, // CauseAdminReset
-				cleanupNet: srv.CleanupNetworking,
-				closeStore: store.Close,
+			tracker.beginDrain()
+			rep := runShutdown(shutdownDeps{
+				cancel:        stop,
+				stopTLSIntake: stopTLSIntake,
+				httpSrv:       httpSrv,
+				tlsSrv:        tlsSrv,
+				httpDone:      httpDone,
+				tlsDone:       tlsDone,
+				waitHandlers:  tracker.wait,
+				coaSrv:        coaSrv,
+				stopEnf:       srv.StopEnforcer,
+				shutAcct:      srv.ShutdownAccountingWithTimeout,
+				acctOff:       func() { srv.EmitAccountingOnOff("Accounting-Off", 6) }, // CauseAdminReset
+				cleanupNet:    srv.CleanupNetworking,
+				closeStore:    store.Close,
 			})
-			tlsMu.Lock()
-			started := tlsStarted
-			tlsMu.Unlock()
-			if started {
-				select {
-				case <-tlsDone:
-				case <-time.After(httpShutdownTimeout):
-					log.Printf("netpilot HTTPS listener exit wait timed out")
-				}
+			if rep.Clean {
+				log.Printf("netpilot: shutdown complete; network rules restored and store closed")
+			} else {
+				log.Printf("netpilot: shutdown INCOMPLETE (%s); store_closed=%v", strings.Join(rep.IncompleteReasons, "; "), rep.StoreClosed)
 			}
-			log.Printf("netpilot: network rules restored to pre-install state")
 		})
 	}
 
@@ -241,6 +472,7 @@ func runMain() error {
 
 	log.Printf("netpilot listening on %s (mode=%s, db=%s, ifaces=%v)", *listen, *mode, *dbPath, ifaces)
 	err = httpSrv.ListenAndServe()
+	close(httpDone)
 	doShutdown()
 	<-shutDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -313,13 +313,7 @@ func outboxBackoff(attempts int) time.Duration {
 	return d
 }
 
-// Enqueue atomically persists an accounting event BEFORE network transmission.
-// It reloads disk state under the directory lock so multiple independent processes/instances
-// sharing dir never lose each other's events. Duplicate event IDs are treated idempotently.
-func (o *AccountingOutbox) Enqueue(ev AccountingEvent) (AccountingEvent, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	now := o.nowFn()
+func (o *AccountingOutbox) normalizeEvent(ev AccountingEvent, now time.Time) (AccountingEvent, error) {
 	if ev.ID == "" {
 		ev.ID = newEventID()
 	}
@@ -332,97 +326,154 @@ func (o *AccountingOutbox) Enqueue(ev AccountingEvent) (AccountingEvent, error) 
 	if ev.StatusType != "Accounting-On" && ev.StatusType != "Accounting-Off" && strings.TrimSpace(ev.SessionID) == "" {
 		return AccountingEvent{}, fmt.Errorf("missing Acct-Session-Id for %s event", ev.StatusType)
 	}
+	return ev, nil
+}
 
-	var saved AccountingEvent
+// applyEventLocked applies one normalized event to working copies of events and state.
+// It enforces exact-ID idempotency, per-session Interim-Update coalescing, capacity/overflow
+// semantics, and monotonic per-session sequence numbering.
+// Returns (savedEvent, changed, err). When err != nil and err is an overflow, state.OverflowCount
+// and state.LastError are updated on state so callers can persist the diagnostic counter.
+func (o *AccountingOutbox) applyEventLocked(nextEvents *[]AccountingEvent, nextState *AccountingState, ev AccountingEvent) (AccountingEvent, bool, error) {
+	// Idempotency: if an event with the exact same stable ID is already queued, return it cleanly.
+	for _, cur := range *nextEvents {
+		if cur.ID == ev.ID {
+			return cur, false, nil
+		}
+	}
+
+	// Coalesce duplicate pending Interim-Update for the same session (keep latest counters).
+	if ev.StatusType == "Interim-Update" {
+		for i := len(*nextEvents) - 1; i >= 0; i-- {
+			if (*nextEvents)[i].SessionID == ev.SessionID && (*nextEvents)[i].StatusType == "Interim-Update" {
+				ev.Seq = (*nextEvents)[i].Seq
+				ev.Attempts = 0
+				ev.NextRetryAt = ""
+				ev.LastError = ""
+				(*nextEvents)[i] = ev
+				nextState.TotalEnqueued++
+				return ev, true, nil
+			}
+		}
+	}
+
+	if len(*nextEvents) >= o.maxEvents {
+		// Last resort before rejecting: coalesce any other duplicate pending Interim-Update across sessions.
+		coalesced := false
+		seenInterim := map[string]int{}
+		for i := 0; i < len(*nextEvents); i++ {
+			if (*nextEvents)[i].StatusType != "Interim-Update" {
+				continue
+			}
+			if prevIdx, ok := seenInterim[(*nextEvents)[i].SessionID]; ok {
+				*nextEvents = append((*nextEvents)[:prevIdx], (*nextEvents)[prevIdx+1:]...)
+				coalesced = true
+				break
+			}
+			seenInterim[(*nextEvents)[i].SessionID] = i
+		}
+		if !coalesced {
+			nextState.OverflowCount++
+			msg := fmt.Sprintf("accounting outbox full (%d/%d); refusing to silently drop %s for session=%s",
+				len(*nextEvents), o.maxEvents, ev.StatusType, ev.SessionID)
+			nextState.LastError = msg
+			log.Printf("netpilot radius outbox: ERROR %s", msg)
+			return AccountingEvent{}, false, fmt.Errorf("%s", msg)
+		}
+	}
+
+	seqKey := ev.SessionID
+	if seqKey == "" {
+		seqKey = "_nas_"
+	}
+	nextState.NextSeqBySess[seqKey]++
+	ev.Seq = nextState.NextSeqBySess[seqKey]
+	*nextEvents = append(*nextEvents, ev)
+	nextState.TotalEnqueued++
+	return ev, true, nil
+}
+
+// Enqueue atomically persists an accounting event BEFORE network transmission.
+// It reloads disk state under the directory lock so multiple independent processes/instances
+// sharing dir never lose each other's events. Duplicate event IDs are treated idempotently.
+func (o *AccountingOutbox) Enqueue(ev AccountingEvent) (AccountingEvent, error) {
+	saved, err := o.EnqueueBatch([]AccountingEvent{ev})
+	if len(saved) == 1 {
+		return saved[0], err
+	}
+	return AccountingEvent{}, err
+}
+
+// EnqueueBatch atomically persists a FIFO batch of accounting events using a single
+// directory lock acquisition, load, JSON serialization, and fsync per file.
+// It preserves exact-ID idempotency, per-session ordering, Interim-Update coalescing,
+// capacity/overflow counters, and durability guarantees.
+// If an event fails validation or hits capacity after earlier events in the batch were
+// accepted, the accepted prefix is persisted atomically and returned alongside the error
+// so callers know exactly which events are durably stored. On disk/persistence failure,
+// (nil, err) is returned and in-memory state is not modified.
+func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEvent, error) {
+	if len(evs) == 0 {
+		return nil, nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := o.nowFn()
+
+	var confirmed []AccountingEvent
+	var batchErr error
 	err := db.WithDirLock(o.dir, outboxLockFileName, func() error {
 		if err := o.loadLocked(); err != nil {
 			return err
 		}
-
-		// Idempotency: if an event with the exact same stable ID is already queued, return it cleanly.
-		for _, cur := range o.events {
-			if cur.ID == ev.ID {
-				saved = cur
-				return nil
-			}
-		}
-
 		nextEvents := append([]AccountingEvent(nil), o.events...)
 		nextState := cloneState(o.state)
+		eventsChanged := false
+		stateChanged := false
+		localConfirmed := make([]AccountingEvent, 0, len(evs))
 
-		// Coalesce duplicate pending Interim-Update for the same session (keep latest counters).
-		if ev.StatusType == "Interim-Update" {
-			for i := len(nextEvents) - 1; i >= 0; i-- {
-				if nextEvents[i].SessionID == ev.SessionID && nextEvents[i].StatusType == "Interim-Update" {
-					ev.Seq = nextEvents[i].Seq
-					ev.Attempts = 0
-					ev.NextRetryAt = ""
-					ev.LastError = ""
-					nextEvents[i] = ev
-					nextState.TotalEnqueued++
-					if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
-						return err
-					}
-					if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
-						return err
-					}
-					o.events = nextEvents
-					o.state = nextState
-					saved = ev
-					return nil
-				}
+		for _, rawEv := range evs {
+			ev, nErr := o.normalizeEvent(rawEv, now)
+			if nErr != nil {
+				batchErr = nErr
+				break
+			}
+			saved, changed, aErr := o.applyEventLocked(&nextEvents, &nextState, ev)
+			if aErr != nil {
+				stateChanged = true // OverflowCount / LastError updated
+				batchErr = aErr
+				break
+			}
+			if changed {
+				eventsChanged = true
+				stateChanged = true
+			}
+			localConfirmed = append(localConfirmed, saved)
+		}
+
+		if eventsChanged {
+			if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
+				return err
 			}
 		}
-
-		if len(nextEvents) >= o.maxEvents {
-			// Last resort before rejecting: coalesce any other duplicate pending Interim-Update across sessions.
-			coalesced := false
-			seenInterim := map[string]int{}
-			for i := 0; i < len(nextEvents); i++ {
-				if nextEvents[i].StatusType != "Interim-Update" {
-					continue
-				}
-				if prevIdx, ok := seenInterim[nextEvents[i].SessionID]; ok {
-					nextEvents = append(nextEvents[:prevIdx], nextEvents[prevIdx+1:]...)
-					coalesced = true
-					break
-				}
-				seenInterim[nextEvents[i].SessionID] = i
-			}
-			if !coalesced {
-				nextState.OverflowCount++
-				msg := fmt.Sprintf("accounting outbox full (%d/%d); refusing to silently drop %s for session=%s",
-					len(nextEvents), o.maxEvents, ev.StatusType, ev.SessionID)
-				nextState.LastError = msg
-				if sErr := o.saveJSONLocked(outboxStateFileName, nextState, 0600); sErr == nil {
-					o.state = nextState
-				}
-				log.Printf("netpilot radius outbox: ERROR %s", msg)
-				return fmt.Errorf("%s", msg)
+		if stateChanged {
+			if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
+				return err
 			}
 		}
-
-		seqKey := ev.SessionID
-		if seqKey == "" {
-			seqKey = "_nas_"
+		if eventsChanged {
+			o.events = nextEvents
 		}
-		nextState.NextSeqBySess[seqKey]++
-		ev.Seq = nextState.NextSeqBySess[seqKey]
-		nextEvents = append(nextEvents, ev)
-		nextState.TotalEnqueued++
-
-		if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
-			return err
+		if stateChanged {
+			o.state = nextState
 		}
-		if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
-			return err
-		}
-		o.events = nextEvents
-		o.state = nextState
-		saved = ev
+		confirmed = localConfirmed
 		return nil
 	})
-	return saved, err
+	if err != nil {
+		return nil, err
+	}
+	return confirmed, batchErr
 }
 
 // ProcessDue attempts to deliver due events while enforcing strict per-session FIFO ordering.
