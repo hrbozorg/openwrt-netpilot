@@ -93,17 +93,20 @@ func TestRunShutdownOrderAndAccountingGate(t *testing.T) {
 		tlsDone:       tlsDone,
 		waitHandlers:  func(time.Duration) error { record("wait-handlers"); return nil },
 		waitCoA:       func(time.Duration) error { record("wait-coa"); return nil },
-		stopEnf:       func() { record("stop-enforcer") },
+		stopEnf:       func(time.Duration) error { record("stop-enforcer"); return nil },
 		shutAcct: func(to time.Duration) error {
 			record("shutdown-accounting")
 			return srv.ShutdownAccountingWithTimeout(to)
 		},
-		acctOff:    func() { record("accounting-off"); srv.EmitAccountingOnOff("Accounting-Off", 6) },
+		acctOff: func(to time.Duration) portal.AccountingOffReport {
+			record("accounting-off")
+			return srv.EmitAccountingOnOffReport("Accounting-Off", 6, to)
+		},
 		cleanupNet: func() { record("cleanup-net") },
 		closeStore: func() error { record("close-store"); return store.Close() },
 	})
-	if !rep.Clean || !rep.StoreClosed {
-		t.Fatalf("expected clean shutdown with closed store, got %+v", rep)
+	if !rep.Clean || !rep.NetworkCleaned || !rep.StoreClosed {
+		t.Fatalf("expected clean shutdown with cleaned net and closed store, got %+v", rep)
 	}
 
 	want := []string{
@@ -310,6 +313,7 @@ func TestShutdownIncompleteSkipsStoreClose(t *testing.T) {
 	<-started
 
 	var storeClosed atomic.Bool
+	var netCleaned atomic.Bool
 	tracker.beginDrain()
 	rep := runShutdown(shutdownDeps{
 		httpSrv:        srv,
@@ -317,15 +321,83 @@ func TestShutdownIncompleteSkipsStoreClose(t *testing.T) {
 		waitHandlers:   tracker.wait,
 		httpTimeout:    50 * time.Millisecond,
 		handlerTimeout: 50 * time.Millisecond,
+		cleanupNet: func() {
+			netCleaned.Store(true)
+		},
 		closeStore: func() error {
 			storeClosed.Store(true)
 			return nil
 		},
 	})
-	if rep.Clean || rep.StoreClosed || len(rep.IncompleteReasons) == 0 {
-		t.Fatalf("expected incomplete shutdown skipping store close, got %+v", rep)
+	if rep.Clean || rep.StoreClosed || rep.NetworkCleaned || rep.HandlersExited || len(rep.IncompleteReasons) == 0 {
+		t.Fatalf("expected incomplete shutdown skipping net cleanup & store close, got %+v", rep)
+	}
+	if netCleaned.Load() {
+		t.Fatal("CleanupNetworking MUST be skipped when active HTTP handler timed out")
 	}
 	if storeClosed.Load() {
 		t.Fatal("store.Close MUST be skipped when active handlers timed out")
 	}
+}
+
+func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
+	t.Run("coa_timeout_skips_cleanup_and_store_close", func(t *testing.T) {
+		var netCleaned, storeClosed atomic.Bool
+		rep := runShutdown(shutdownDeps{
+			waitCoA:    func(time.Duration) error { return context.DeadlineExceeded },
+			cleanupNet: func() { netCleaned.Store(true) },
+			closeStore: func() error { storeClosed.Store(true); return nil },
+		})
+		if rep.Clean || rep.CoAExited || rep.NetworkCleaned || rep.StoreClosed || netCleaned.Load() || storeClosed.Load() {
+			t.Fatalf("CoA timeout must block cleanupNet & store.Close: %+v", rep)
+		}
+	})
+
+	t.Run("enforcer_timeout_skips_cleanup_and_store_close", func(t *testing.T) {
+		var netCleaned, storeClosed atomic.Bool
+		rep := runShutdown(shutdownDeps{
+			stopEnf:    func(time.Duration) error { return context.DeadlineExceeded },
+			cleanupNet: func() { netCleaned.Store(true) },
+			closeStore: func() error { storeClosed.Store(true); return nil },
+		})
+		if rep.Clean || rep.EnforcerExited || rep.NetworkCleaned || rep.StoreClosed || netCleaned.Load() || storeClosed.Load() {
+			t.Fatalf("Enforcer timeout must block cleanupNet & store.Close: %+v", rep)
+		}
+	})
+
+	t.Run("accounting_flush_timeout_skips_acct_off_and_store_close", func(t *testing.T) {
+		var acctOffCalled, storeClosed atomic.Bool
+		rep := runShutdown(shutdownDeps{
+			shutAcct: func(time.Duration) error { return context.DeadlineExceeded },
+			acctOff: func(time.Duration) portal.AccountingOffReport {
+				acctOffCalled.Store(true)
+				return portal.AccountingOffReport{Status: portal.AcctOffDelivered}
+			},
+			cleanupNet: func() {},
+			closeStore: func() error { storeClosed.Store(true); return nil },
+		})
+		if rep.Clean || rep.AccountingDrained || rep.StoreClosed || acctOffCalled.Load() || storeClosed.Load() {
+			t.Fatalf("Accounting timeout must skip sync Accounting-Off & store.Close: %+v", rep)
+		}
+	})
+
+	t.Run("acct_off_pending_never_reports_clean_true", func(t *testing.T) {
+		rep := runShutdown(shutdownDeps{
+			acctOff: func(time.Duration) portal.AccountingOffReport {
+				return portal.AccountingOffReport{
+					Status:  portal.AcctOffPersistedPendingDelivery,
+					EventID: "nas-accounting-off-1",
+					Err:     context.DeadlineExceeded,
+				}
+			},
+			cleanupNet: func() {},
+			closeStore: func() error { return nil },
+		})
+		if rep.Clean || !rep.NetworkCleaned || !rep.StoreClosed {
+			t.Fatalf("expected Clean=false (pending delivery) with safe net/store teardown, got %+v", rep)
+		}
+		if rep.AccountingOff.Status != portal.AcctOffPersistedPendingDelivery {
+			t.Fatalf("expected persisted_pending_delivery, got %+v", rep.AccountingOff)
+		}
+	})
 }

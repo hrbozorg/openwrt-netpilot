@@ -606,3 +606,88 @@ func BenchmarkFlushDeferredAccounting(b *testing.B) {
 		}
 	})
 }
+
+func TestAccountingOffDeliveryAndFailureSemantics(t *testing.T) {
+	t.Run("server_unreachable_reports_persisted_pending_delivery", func(t *testing.T) {
+		store, err := db.Open(filepath.Join(t.TempDir(), "acctoff-unreach.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		srv := NewServer(store, []string{"br-lan"}, "strong-acctoff-secret-1", t.TempDir())
+		srv.Mode = "captive_portal"
+		srv.RadiusMode = "external"
+		srv.RadiusAcctOnOff = true
+		srv.RadiusServer = "127.0.0.1"
+		ob, err := radius.NewAccountingOutbox(store.Dir(), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ob.SetSendFunc(func(_ radius.ClientConfig, _ radius.AccountingEvent) error {
+			return os.ErrDeadlineExceeded
+		})
+		srv.Outbox = ob
+
+		rep := srv.EmitAccountingOnOffReport("Accounting-Off", 6, time.Second)
+		if rep.Status != AcctOffPersistedPendingDelivery || rep.EventID == "" || rep.Err == nil {
+			t.Fatalf("expected persisted_pending_delivery, got %+v", rep)
+		}
+		if !ob.ContainsEvent(rep.EventID) {
+			t.Fatalf("expected Accounting-Off event %s persisted in outbox", rep.EventID)
+		}
+		if err := srv.EmitAccountingOnOffErr("Accounting-Off", 6); err == nil {
+			t.Fatal("EmitAccountingOnOffErr must NOT return nil when event is only pending delivery")
+		}
+	})
+
+	t.Run("outbox_unavailable_at_shutdown_reports_persist_failed", func(t *testing.T) {
+		store, err := db.Open(filepath.Join(t.TempDir(), "acctoff-noob.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		if err := os.MkdirAll(filepath.Join(store.Dir(), "accounting-outbox.json"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		srv := NewServer(store, []string{"br-lan"}, "strong-acctoff-secret-2", t.TempDir())
+		srv.Mode = "captive_portal"
+		srv.RadiusMode = "external"
+		srv.RadiusAcctOnOff = true
+
+		rep := srv.EmitAccountingOnOffReport("Accounting-Off", 6, time.Second)
+		if rep.Status != AcctOffPersistFailed || rep.Err == nil {
+			t.Fatalf("expected persist_failed when outbox unavailable, got %+v", rep)
+		}
+		if srv.deferredAcctCount() != 0 {
+			t.Fatalf("Accounting-Off must not be silently placed only in volatile deferred queue, got %d", srv.deferredAcctCount())
+		}
+	})
+
+	t.Run("outbox_full_at_shutdown_reports_persist_failed", func(t *testing.T) {
+		store, err := db.Open(filepath.Join(t.TempDir(), "acctoff-full.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		ob, err := radius.NewAccountingOutbox(store.Dir(), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = ob.Enqueue(radius.AccountingEvent{ID: "f1", SessionID: "s1", StatusType: "Start", EventTime: 1})
+		_, _ = ob.Enqueue(radius.AccountingEvent{ID: "f2", SessionID: "s2", StatusType: "Start", EventTime: 2})
+
+		srv := NewServer(store, []string{"br-lan"}, "strong-acctoff-secret-3", t.TempDir())
+		srv.Mode = "captive_portal"
+		srv.RadiusMode = "external"
+		srv.RadiusAcctOnOff = true
+		srv.Outbox = ob
+
+		rep := srv.EmitAccountingOnOffReport("Accounting-Off", 6, time.Second)
+		if rep.Status != AcctOffPersistFailed || rep.Err == nil {
+			t.Fatalf("expected persist_failed when outbox full, got %+v", rep)
+		}
+		if ob.Status().OverflowCount != 1 {
+			t.Fatalf("expected OverflowCount=1, got %d", ob.Status().OverflowCount)
+		}
+	})
+}

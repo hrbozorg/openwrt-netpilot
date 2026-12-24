@@ -500,29 +500,67 @@ func (s *Server) ShutdownAccountingWithTimeout(timeout time.Duration) error {
 	}
 }
 
+// AccountingOffStatus classifies shutdown/startup NAS Accounting-On/Off persistence & delivery truthfully.
+type AccountingOffStatus string
+
+const (
+	AcctOffDisabled                 AccountingOffStatus = "disabled"
+	AcctOffDelivered                AccountingOffStatus = "delivered"
+	AcctOffPersistedPendingDelivery AccountingOffStatus = "persisted_pending_delivery"
+	AcctOffPersistFailed            AccountingOffStatus = "persist_failed"
+)
+
+// AccountingOffReport separates durable enqueue outcome from actual server acknowledgment.
+type AccountingOffReport struct {
+	Status  AccountingOffStatus `json:"status"`
+	EventID string              `json:"event_id,omitempty"`
+	Detail  string              `json:"detail,omitempty"`
+	Err     error               `json:"-"`
+}
+
+const defaultAcctOffDeliveryTimeout = 5 * time.Second
+
 // EmitAccountingOnOff durably enqueues and attempts to deliver RFC 2866 Accounting-On (startup)
 // or Accounting-Off (shutdown) when explicitly enabled via UCI radius_acct_on_off.
-// When the Outbox is unavailable, it NEVER sends an untracked direct UDP packet; instead it
-// buffers the event in memory for retry once the Outbox recovers and logs loudly.
+// When the Outbox is unavailable, it NEVER sends an untracked direct UDP packet.
 func (s *Server) EmitAccountingOnOff(statusType string, cause uint32) {
 	_ = s.EmitAccountingOnOffErr(statusType, cause)
 }
 
-// EmitAccountingOnOffErr is the error-returning form of EmitAccountingOnOff.
-func (s *Server) EmitAccountingOnOffErr(statusType string, cause uint32) error {
+// EmitAccountingOnOffReport durably enqueues an Accounting-On/Off event with a stable ID and
+// attempts bounded delivery of THAT exact event without blocking indefinitely behind another
+// ProcessDue worker or trusting unrelated ProcessDue return values.
+func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, timeout time.Duration) AccountingOffReport {
 	s.mu.RLock()
 	enabled := s.RadiusAcctOnOff
 	mode := uci.NormalizeRadiusMode(s.RadiusMode)
 	s.mu.RUnlock()
 	if !enabled || mode == "off" {
-		return nil
+		return AccountingOffReport{Status: AcctOffDisabled}
+	}
+	if timeout <= 0 {
+		timeout = defaultAcctOffDeliveryTimeout
 	}
 	cfg := s.radiusClientConfig()
 	ob := s.ensureOutbox()
 	nasIP, _ := cfg.EffectiveNASIP(true)
 	now := time.Now().UTC()
+
+	var evID string
+	if statusType == "Accounting-Off" {
+		// Cache one stable ID per server shutdown lifecycle so retries are idempotent.
+		s.outboxLifeMu.Lock()
+		if s.acctOffEventID == "" {
+			s.acctOffEventID = fmt.Sprintf("nas-accounting-off-%d", now.UnixNano())
+		}
+		evID = s.acctOffEventID
+		s.outboxLifeMu.Unlock()
+	} else {
+		evID = fmt.Sprintf("nas-%s-%d", strings.ToLower(statusType), now.UnixNano())
+	}
+
 	ev := radius.AccountingEvent{
-		ID:         fmt.Sprintf("nas-%s-%d", strings.ToLower(statusType), now.UnixNano()),
+		ID:         evID,
 		StatusType: statusType,
 		NASID:      cfg.NASID,
 		NASIP:      nasIP,
@@ -531,32 +569,71 @@ func (s *Server) EmitAccountingOnOffErr(statusType string, cause uint32) error {
 	}
 	if ob == nil {
 		err := fmt.Errorf("accounting outbox unavailable for %s (%s)", statusType, s.lastOutboxError())
+		if statusType == "Accounting-Off" {
+			detail := fmt.Sprintf("Accounting-Off (id=%s) NOT durably stored: %v", evID, err)
+			s.recordEvent("error", "radius", detail)
+			log.Printf("netpilot radius acct: ERROR %s", detail)
+			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: detail, Err: err}
+		}
 		if defErr := s.deferAccountingEvent(ev, err); defErr != nil {
 			s.recordEvent("error", "radius", err.Error()+fmt.Sprintf(" (REJECTED; NOT buffered: %v)", defErr))
 			log.Printf("netpilot radius acct: ERROR %v (REJECTED; NOT buffered: %v)", err, defErr)
-			return fmt.Errorf("%w: %v", err, defErr)
+			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: defErr.Error(), Err: fmt.Errorf("%w: %v", err, defErr)}
 		}
 		s.recordEvent("error", "radius", err.Error()+" (deferred in memory; NOT sent directly and NOT crash-safe until Outbox recovers)")
 		log.Printf("netpilot radius acct: ERROR %v", err)
-		return err
+		return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: "deferred in memory only; NOT durably stored", Err: err}
 	}
-	_ = s.flushDeferredAccounting(ob)
+
+	if statusType != "Accounting-Off" {
+		_ = s.flushDeferredAccounting(ob)
+	}
 	if _, err := ob.Enqueue(ev); err != nil {
+		if statusType == "Accounting-Off" {
+			detail := fmt.Sprintf("Accounting-Off (id=%s) NOT durably stored: %v", evID, err)
+			s.recordEvent("error", "radius", detail)
+			log.Printf("netpilot radius acct: ERROR %s", detail)
+			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: detail, Err: err}
+		}
 		if defErr := s.deferAccountingEvent(ev, err); defErr != nil {
 			s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (REJECTED; NOT buffered: %v)", statusType, err, defErr))
 			log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v (REJECTED; NOT buffered: %v)", statusType, err, defErr)
-			return fmt.Errorf("%w: %v", err, defErr)
+			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: defErr.Error(), Err: fmt.Errorf("%w: %v", err, defErr)}
 		}
 		s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (deferred in memory; NOT crash-safe until Outbox recovers)", statusType, err))
 		log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v", statusType, err)
-		return err
+		return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: "deferred in memory only; NOT durably stored", Err: err}
 	}
-	if _, _, err := ob.ProcessDue(cfg, 32); err != nil {
-		s.recordEvent("error", "radius", fmt.Sprintf("%s persisted but delivery pass error: %v", statusType, err))
-		log.Printf("netpilot radius acct: %s persisted but flush error: %v", statusType, err)
-		return err
+
+	// Verify delivery of THIS EXACT event ID (never assume delivery from ProcessDue err == nil).
+	acked, pending, sendErr := ob.TryProcessEvent(cfg, ev.ID, timeout)
+	if acked && !pending {
+		return AccountingOffReport{Status: AcctOffDelivered, EventID: ev.ID, Detail: statusType + " acknowledged by server"}
 	}
-	return nil
+	if sendErr == nil {
+		sendErr = fmt.Errorf("%s (id=%s) remains pending delivery in outbox", statusType, ev.ID)
+	}
+	detail := fmt.Sprintf("%s (id=%s) durably persisted, pending delivery: %v", statusType, ev.ID, sendErr)
+	s.recordEvent("warn", "radius", detail)
+	log.Printf("netpilot radius acct: WARN %s", detail)
+	return AccountingOffReport{
+		Status:  AcctOffPersistedPendingDelivery,
+		EventID: ev.ID,
+		Detail:  detail,
+		Err:     sendErr,
+	}
+}
+
+// EmitAccountingOnOffErr is the error-returning form of EmitAccountingOnOff.
+func (s *Server) EmitAccountingOnOffErr(statusType string, cause uint32) error {
+	rep := s.EmitAccountingOnOffReport(statusType, cause, defaultAcctOffDeliveryTimeout)
+	if rep.Status == AcctOffDisabled || rep.Status == AcctOffDelivered {
+		return nil
+	}
+	if rep.Err != nil {
+		return rep.Err
+	}
+	return fmt.Errorf("%s status=%s: %s", statusType, rep.Status, rep.Detail)
 }
 
 // stopEventID returns a deterministic event identifier for a session's Accounting-Stop

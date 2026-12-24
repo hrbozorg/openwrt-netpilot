@@ -19,11 +19,24 @@ import (
 const (
 	outboxFileName         = "accounting-outbox.json"
 	outboxStateFileName    = "accounting-state.json"
+	outboxTxnFileName      = "accounting-txn.json"
 	outboxLockFileName     = ".accounting-outbox.lock"
 	DefaultOutboxMaxEvents = 512
 	outboxBaseBackoff      = 2 * time.Second
 	outboxMaxBackoff       = 5 * time.Minute
 )
+
+// outboxTxn is the single atomic write-ahead commit record written and fsynced BEFORE
+// materializing accounting-outbox.json and accounting-state.json.
+// Because accounting-txn.json is atomically renamed in one POSIX operation, a crash or
+// write/rename failure while updating either target file cannot leave the outbox permanently
+// inconsistent: the next loadLocked() replays the committed generation to repair both files.
+type outboxTxn struct {
+	Version    int               `json:"version"`
+	Generation uint64            `json:"generation"`
+	Events     []AccountingEvent `json:"events"`
+	State      AccountingState   `json:"state"`
+}
 
 // AccountingEvent represents a single durable RFC 2866 Accounting-Request record.
 type AccountingEvent struct {
@@ -50,6 +63,7 @@ type AccountingEvent struct {
 // AccountingState persists cumulative outbox diagnostics & per-session sequence counters.
 type AccountingState struct {
 	Version        int               `json:"version"`
+	Generation     uint64            `json:"generation,omitempty"`
 	LastSentAt     string            `json:"last_sent_at,omitempty"`
 	LastAckAt      string            `json:"last_ack_at,omitempty"`
 	LastOnAt       string            `json:"last_on_at,omitempty"`
@@ -97,14 +111,15 @@ type deliveryOutcome struct {
 //   - Every mutating disk operation runs under db.WithDirLock and reloads the latest on-disk snapshot first,
 //     preventing separate processes (e.g. daemon and CLI) from clobbering each other's queued events.
 type AccountingOutbox struct {
-	mu        sync.Mutex
-	procMu    sync.Mutex
-	dir       string
-	maxEvents int
-	sendFn    func(cfg ClientConfig, ev AccountingEvent) error
-	events    []AccountingEvent
-	state     AccountingState
-	nowFn     func() time.Time
+	mu         sync.Mutex
+	procMu     sync.Mutex
+	dir        string
+	maxEvents  int
+	sendFn     func(cfg ClientConfig, ev AccountingEvent) error
+	events     []AccountingEvent
+	state      AccountingState
+	nowFn      func() time.Time
+	saveHookFn func(stage, name string) error // test-only fault-injection hook
 }
 
 // NewAccountingOutbox opens (or recovers) the persistent Accounting Outbox inside dir.
@@ -160,7 +175,62 @@ func (o *AccountingOutbox) load() error {
 	})
 }
 
+func reconcileStateFromEvents(state *AccountingState, events []AccountingEvent) {
+	if state.NextSeqBySess == nil {
+		state.NextSeqBySess = map[string]uint64{}
+	}
+	if state.Version == 0 {
+		state.Version = 1
+	}
+	for _, ev := range events {
+		key := ev.SessionID
+		if key == "" {
+			key = "_nas_"
+		}
+		if ev.Seq > state.NextSeqBySess[key] {
+			state.NextSeqBySess[key] = ev.Seq
+		}
+	}
+	// Preserve internal counter invariant if a legacy partial write left TotalEnqueued lagging.
+	minEnqueued := state.TotalAcked + uint64(len(events))
+	if state.TotalEnqueued < minEnqueued {
+		state.TotalEnqueued = minEnqueued
+	}
+}
+
 func (o *AccountingOutbox) loadLocked() error {
+	// Phase 0: if a committed write-ahead transaction journal exists, replay it first so
+	// accounting-outbox.json and accounting-state.json are restored to one consistent generation.
+	txnPath := filepath.Join(o.dir, outboxTxnFileName)
+	if tb, tErr := os.ReadFile(txnPath); tErr == nil {
+		if len(strings.TrimSpace(string(tb))) > 0 {
+			var txn outboxTxn
+			if jErr := json.Unmarshal(tb, &txn); jErr != nil {
+				if _, pErr := o.preserveCorruptLocked(txnPath, jErr); pErr != nil {
+					return fmt.Errorf("preserve corrupt %s: %w (original: %v)", outboxTxnFileName, pErr, jErr)
+				}
+			} else {
+				reconcileStateFromEvents(&txn.State, txn.Events)
+				if txn.Generation > txn.State.Generation {
+					txn.State.Generation = txn.Generation
+				}
+				if err := o.materializeLocked(txn.Events, txn.State); err != nil {
+					return fmt.Errorf("replay %s (gen=%d): %w", outboxTxnFileName, txn.Generation, err)
+				}
+				if err := o.removeTxnLocked(); err != nil {
+					log.Printf("netpilot radius outbox: warning removing replayed %s: %v", outboxTxnFileName, err)
+				}
+				o.events = txn.Events
+				o.state = txn.State
+				return nil
+			}
+		} else {
+			_ = os.Remove(txnPath)
+		}
+	} else if !errors.Is(tErr, os.ErrNotExist) {
+		return fmt.Errorf("read %s: %w", outboxTxnFileName, tErr)
+	}
+
 	var state AccountingState
 	statePath := filepath.Join(o.dir, outboxStateFileName)
 	sb, err := os.ReadFile(statePath)
@@ -216,9 +286,76 @@ func (o *AccountingOutbox) loadLocked() error {
 		}
 	}
 
+	reconcileStateFromEvents(&state, events)
 	o.state = state
 	o.events = events
 	return nil
+}
+
+func (o *AccountingOutbox) saveHook(stage, name string) error {
+	if o.saveHookFn != nil {
+		return o.saveHookFn(stage, name)
+	}
+	return nil
+}
+
+func (o *AccountingOutbox) materializeLocked(events []AccountingEvent, state AccountingState) error {
+	if events == nil {
+		events = []AccountingEvent{}
+	}
+	if err := o.saveJSONLocked(outboxFileName, events, 0600); err != nil {
+		return err
+	}
+	if err := o.saveJSONLocked(outboxStateFileName, state, 0600); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (o *AccountingOutbox) removeTxnLocked() error {
+	if err := o.saveHook("remove", outboxTxnFileName); err != nil {
+		return err
+	}
+	err := os.Remove(filepath.Join(o.dir, outboxTxnFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// commitLocked atomically commits (events, state) across both accounting-outbox.json and
+// accounting-state.json using accounting-txn.json as the single POSIX commit point:
+//   - If writing/renaming accounting-txn.json fails, committed==false and neither file changed.
+//   - Once accounting-txn.json is atomically renamed, committed==true and the generation is
+//     durable even if materializing either target file fails; the next loadLocked() replays it.
+func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState AccountingState) (committed bool, err error) {
+	if nextEvents == nil {
+		nextEvents = []AccountingEvent{}
+	}
+	reconcileStateFromEvents(&nextState, nextEvents)
+	nextState.Generation = o.state.Generation + 1
+	txn := outboxTxn{
+		Version:    1,
+		Generation: nextState.Generation,
+		Events:     nextEvents,
+		State:      nextState,
+	}
+	if wErr := o.saveJSONLocked(outboxTxnFileName, txn, 0600); wErr != nil {
+		return false, wErr
+	}
+	// Commit point reached: generation is now durably recorded in accounting-txn.json.
+	o.events = nextEvents
+	o.state = nextState
+
+	if mErr := o.materializeLocked(nextEvents, nextState); mErr != nil {
+		// Retain accounting-txn.json so the next loadLocked() finishes materializing cleanly.
+		return true, fmt.Errorf("transaction committed (gen=%d) in %s, but materializing outbox files failed: %w", nextState.Generation, outboxTxnFileName, mErr)
+	}
+	if rErr := o.removeTxnLocked(); rErr != nil {
+		// Files are already materialized at nextState.Generation; replaying txn on next load is idempotent.
+		log.Printf("netpilot radius outbox: warning removing committed %s (gen=%d): %v", outboxTxnFileName, nextState.Generation, rErr)
+	}
+	return true, nil
 }
 
 // preserveCorruptLocked moves path to a collision-free backup filename (<path>.corrupt.<unix>.<n>).
@@ -262,6 +399,10 @@ func (o *AccountingOutbox) saveJSONLocked(name string, src any, perm os.FileMode
 			_ = os.Remove(tmpName)
 		}
 	}()
+	if err := o.saveHook("write", name); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -275,6 +416,9 @@ func (o *AccountingOutbox) saveJSONLocked(name string, src any, perm os.FileMode
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := o.saveHook("rename", name); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, filepath.Join(o.dir, name)); err != nil {
@@ -451,26 +595,24 @@ func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEven
 			localConfirmed = append(localConfirmed, saved)
 		}
 
-		if eventsChanged {
-			if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
-				return err
+		if eventsChanged || stateChanged {
+			committed, cErr := o.commitLocked(nextEvents, nextState)
+			if committed {
+				confirmed = localConfirmed
 			}
-		}
-		if stateChanged {
-			if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
-				return err
+			if cErr != nil {
+				return cErr
 			}
+		} else {
+			confirmed = localConfirmed
 		}
-		if eventsChanged {
-			o.events = nextEvents
-		}
-		if stateChanged {
-			o.state = nextState
-		}
-		confirmed = localConfirmed
 		return nil
 	})
 	if err != nil {
+		if len(confirmed) > 0 {
+			// Batch IS durably committed in accounting-txn.json; never report as fully uncommitted.
+			return confirmed, err
+		}
 		return nil, err
 	}
 	return confirmed, batchErr
@@ -632,15 +774,8 @@ func (o *AccountingOutbox) ProcessDue(cfg ClientConfig, maxBatch int) (delivered
 			if !changed {
 				return nil
 			}
-			if err := o.saveJSONLocked(outboxFileName, nextEvents, 0600); err != nil {
-				return err
-			}
-			if err := o.saveJSONLocked(outboxStateFileName, nextState, 0600); err != nil {
-				return err
-			}
-			o.events = nextEvents
-			o.state = nextState
-			return nil
+			_, cErr := o.commitLocked(nextEvents, nextState)
+			return cErr
 		})
 		o.mu.Unlock()
 
@@ -653,6 +788,157 @@ func (o *AccountingOutbox) ProcessDue(cfg ClientConfig, maxBatch int) (delivered
 		}
 	}
 	return delivered, failed, nil
+}
+
+// ContainsEvent reports whether an event with the given ID is currently pending in the outbox.
+func (o *AccountingOutbox) ContainsEvent(id string) bool {
+	if id == "" {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	found := false
+	_ = db.WithDirLock(o.dir, outboxLockFileName, func() error {
+		if lErr := o.loadLocked(); lErr != nil {
+			return lErr
+		}
+		for _, ev := range o.events {
+			if ev.ID == id {
+				found = true
+				break
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+// TryProcessEvent attempts to deliver ONE specific persisted event (by exact ID) within a
+// bounded timeout without blocking indefinitely behind another ProcessDue worker holding procMu.
+// Returns (acked, stillPending, err). When procMu cannot be acquired within timeout, returns
+// (false, true, err) so shutdown callers never hang indefinitely or falsely claim delivery.
+func (o *AccountingOutbox) TryProcessEvent(cfg ClientConfig, targetID string, timeout time.Duration) (acked bool, pending bool, err error) {
+	if targetID == "" {
+		return false, false, fmt.Errorf("missing target event ID")
+	}
+	deadline := time.Now().Add(timeout)
+	acquired := false
+	if timeout <= 0 {
+		acquired = o.procMu.TryLock()
+	} else {
+		for {
+			if o.procMu.TryLock() {
+				acquired = true
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !acquired {
+		return false, true, fmt.Errorf("outbox delivery worker busy; event %s remains persisted pending delivery", targetID)
+	}
+	defer o.procMu.Unlock()
+
+	var target AccountingEvent
+	var found bool
+	var sendFn func(ClientConfig, AccountingEvent) error
+	o.mu.Lock()
+	sendFn = o.sendFn
+	loadErr := db.WithDirLock(o.dir, outboxLockFileName, func() error {
+		if lErr := o.loadLocked(); lErr != nil {
+			return lErr
+		}
+		for _, ev := range o.events {
+			if ev.ID == targetID {
+				target = ev
+				found = true
+				break
+			}
+		}
+		return nil
+	})
+	o.mu.Unlock()
+	if loadErr != nil {
+		return false, true, loadErr
+	}
+	if !found {
+		return false, false, nil
+	}
+
+	// Cap per-attempt timeout to remaining shutdown budget when timeout > 0.
+	sendCfg := cfg
+	if timeout > 0 {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false, true, fmt.Errorf("delivery deadline expired before sending event %s", targetID)
+		}
+		if sendCfg.Timeout <= 0 || sendCfg.Timeout > rem {
+			sendCfg.Timeout = rem
+		}
+		sendCfg.Retries = 0
+	}
+
+	sendTime := o.now()
+	sendErr := sendFn(sendCfg, target)
+
+	o.mu.Lock()
+	persistErr := db.WithDirLock(o.dir, outboxLockFileName, func() error {
+		if lErr := o.loadLocked(); lErr != nil {
+			return lErr
+		}
+		nextEvents := append([]AccountingEvent(nil), o.events...)
+		nextState := cloneState(o.state)
+		idx := -1
+		for i := range nextEvents {
+			if nextEvents[i].ID == targetID {
+				idx = i
+				break
+			}
+		}
+		if target.Attempts >= 1 {
+			nextState.TotalRetries++
+		}
+		nextState.LastSentAt = sendTime.Format(time.RFC3339)
+		if sendErr == nil {
+			nextState.TotalAcked++
+			nextState.LastAckAt = sendTime.Format(time.RFC3339)
+			nextState.LastError = ""
+			switch target.StatusType {
+			case "Accounting-On":
+				nextState.LastOnAt = sendTime.Format(time.RFC3339)
+			case "Accounting-Off":
+				nextState.LastOffAt = sendTime.Format(time.RFC3339)
+			}
+			if idx >= 0 {
+				nextEvents = append(nextEvents[:idx], nextEvents[idx+1:]...)
+			}
+		} else {
+			backoff := outboxBackoff(target.Attempts + 1)
+			nextState.LastError = fmt.Sprintf("%s (%s): %v", target.StatusType, target.SessionID, sendErr)
+			if idx >= 0 {
+				nextEvents[idx].Attempts++
+				nextEvents[idx].LastError = sendErr.Error()
+				nextEvents[idx].NextRetryAt = sendTime.Add(backoff).Format(time.RFC3339)
+			}
+		}
+		_, cErr := o.commitLocked(nextEvents, nextState)
+		return cErr
+	})
+	o.mu.Unlock()
+
+	if sendErr != nil {
+		if persistErr != nil {
+			return false, true, fmt.Errorf("%v (also failed persisting retry state: %v)", sendErr, persistErr)
+		}
+		return false, true, sendErr
+	}
+	if persistErr != nil {
+		return false, true, fmt.Errorf("event %s delivered but failed persisting ack state: %w", targetID, persistErr)
+	}
+	return true, false, nil
 }
 
 // EnqueueAndSend durably enqueues ev first, then immediately tries to deliver due events.

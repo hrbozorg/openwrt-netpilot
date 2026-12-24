@@ -28,6 +28,7 @@ var allowedStoreFiles = map[string]os.FileMode{
 	"zones.json":             0644,
 	"accounting-outbox.json": 0600,
 	"accounting-state.json":  0600,
+	"accounting-txn.json":    0600,
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {

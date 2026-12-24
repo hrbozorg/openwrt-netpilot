@@ -77,6 +77,7 @@ type Server struct {
 	outboxInitErr        string
 	deferredAcct         []radius.AccountingEvent
 	deferredDropped      int64
+	acctOffEventID       string
 	deferredEnqueueFn    func(*radius.AccountingOutbox, radius.AccountingEvent) (bool, error)
 }
 
@@ -1650,6 +1651,12 @@ func (s *Server) StartEnforcerCtx(ctx context.Context, interval time.Duration) {
 
 // StopEnforcer cancels the background enforcement loop and waits for any active tick to exit.
 func (s *Server) StopEnforcer() {
+	_ = s.StopEnforcerWithTimeout(0)
+}
+
+// StopEnforcerWithTimeout cancels the background enforcement loop and waits up to timeout
+// for any active tick to exit. If timeout <= 0, it waits indefinitely.
+func (s *Server) StopEnforcerWithTimeout(timeout time.Duration) error {
 	s.mu.Lock()
 	cancel := s.enforcerCancel
 	s.enforcerCancel = nil
@@ -1657,7 +1664,23 @@ func (s *Server) StopEnforcer() {
 	if cancel != nil {
 		cancel()
 	}
-	s.enforcerWG.Wait()
+	if timeout <= 0 {
+		s.enforcerWG.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.enforcerWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("timed out after %s waiting for active enforcer tick", timeout)
+	}
 }
 
 func (s *Server) clearDeviceEnforcement() {

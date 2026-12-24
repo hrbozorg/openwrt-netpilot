@@ -25,7 +25,9 @@ const (
 	httpShutdownTimeout       = 5 * time.Second
 	handlerWaitTimeout        = 5 * time.Second
 	coaShutdownTimeout        = 5 * time.Second
+	enforcerShutdownTimeout   = 5 * time.Second
 	accountingShutdownTimeout = 10 * time.Second
+	acctOffDeliveryTimeout    = 5 * time.Second
 )
 
 // requestTracker tracks active HTTP/HTTPS handlers so shutdown never closes the Store
@@ -123,20 +125,28 @@ type shutdownDeps struct {
 	coaSrv         *radius.CoAServer
 	stopCoAIntake  func() error
 	waitCoA        func(time.Duration) error
-	stopEnf        func()
+	stopEnf        func(time.Duration) error
 	shutAcct       func(time.Duration) error
-	acctOff        func()
+	acctOff        func(time.Duration) portal.AccountingOffReport
 	cleanupNet     func()
 	closeStore     func() error
 	httpTimeout    time.Duration
 	handlerTimeout time.Duration
 	coaTimeout     time.Duration
+	enfTimeout     time.Duration
 	acctTimeout    time.Duration
+	acctOffTimeout time.Duration
 }
 
 type shutdownReport struct {
 	Clean             bool
 	StoreClosed       bool
+	NetworkCleaned    bool
+	HandlersExited    bool
+	CoAExited         bool
+	EnforcerExited    bool
+	AccountingDrained bool
+	AccountingOff     portal.AccountingOffReport
 	IncompleteReasons []string
 }
 
@@ -160,16 +170,19 @@ func waitChanTimeout(ch <-chan struct{}, timeout time.Duration, label string) er
 
 // runShutdown executes the strict, bounded, deadlock-free daemon teardown ordering:
 //  1. Cancel background contexts (signal, Enforcer ctx, CoA ctx).
-//  2. Stop HTTP, TLS, and CoA intake concurrently (including sealing startTLS against races),
+//  2. Stop HTTP, TLS, and CoA intake concurrently (sealing startTLS against races),
 //     attempting forced connection Close() if graceful Shutdown() fails or times out.
 //  3. Wait for HTTP/TLS listener exits and all in-flight HTTP/HTTPS handlers & CoA callbacks.
-//  4. Stop the Enforcer and wait for any active tick.
-//  5. Permanently close the async Accounting Outbox flush gate and wait for active flushes.
-//  6. Emit synchronous Accounting-Off (safe with closed async flush gate).
-//  7. Cleanup networking rules.
-//  8. Close the Store ONLY if all in-flight handlers, CoA callbacks, and accounting flushes
-//     have finished cleanly. If any boundary timed out, report incomplete shutdown honestly
-//     and skip Store.Close() so active goroutines never hit a closed database.
+//  4. Stop the Enforcer and wait (bounded) for any active tick.
+//  5. Permanently close the async Accounting Outbox flush gate and wait (bounded) for active flushes.
+//  6. Emit synchronous Accounting-Off ONLY if the async Accounting flush worker exited cleanly.
+//  7. Cleanup networking rules ONLY if HTTP/HTTPS handlers, CoA callbacks, and Enforcer all exited.
+//  8. Close the Store ONLY if ALL tracked consumers (HTTP/HTTPS, CoA, Enforcer, Accounting) exited.
+//
+// NOTE on process exit: When runShutdown returns Clean=false, runMain returns a non-nil error so
+// the daemon exits non-zero rather than silently reporting success. Skipping Store.Close() avoids
+// concurrent close races while the process is alive; OS exit then forcibly terminates any still-blocked
+// goroutines.
 func runShutdown(d shutdownDeps) shutdownReport {
 	httpTO := d.httpTimeout
 	if httpTO <= 0 {
@@ -183,12 +196,25 @@ func runShutdown(d shutdownDeps) shutdownReport {
 	if coaTO <= 0 {
 		coaTO = coaShutdownTimeout
 	}
+	enfTO := d.enfTimeout
+	if enfTO <= 0 {
+		enfTO = enforcerShutdownTimeout
+	}
 	acctTO := d.acctTimeout
 	if acctTO <= 0 {
 		acctTO = accountingShutdownTimeout
 	}
+	acctOffTO := d.acctOffTimeout
+	if acctOffTO <= 0 {
+		acctOffTO = acctOffDeliveryTimeout
+	}
 
-	var rep shutdownReport
+	rep := shutdownReport{
+		HandlersExited:    true,
+		CoAExited:         true,
+		EnforcerExited:    true,
+		AccountingDrained: true,
+	}
 	addIncomplete := func(reason string) {
 		rep.IncompleteReasons = append(rep.IncompleteReasons, reason)
 		log.Printf("netpilot shutdown INCOMPLETE: %s", reason)
@@ -245,49 +271,83 @@ func runShutdown(d shutdownDeps) shutdownReport {
 
 	// 3. Explicitly wait for listener exits and active HTTP/HTTPS handlers & CoA callbacks.
 	if err := waitChanTimeout(d.httpDone, handlerTO, "HTTP listener exit"); err != nil {
+		rep.HandlersExited = false
 		addIncomplete(err.Error())
 	}
 	if tlsStarted {
 		if err := waitChanTimeout(d.tlsDone, handlerTO, "HTTPS listener exit"); err != nil {
+			rep.HandlersExited = false
 			addIncomplete(err.Error())
 		}
 	}
 	if d.waitHandlers != nil {
 		if err := d.waitHandlers(handlerTO); err != nil {
+			rep.HandlersExited = false
 			addIncomplete(err.Error())
 		}
 	}
 	if waitCoA != nil {
 		if err := waitCoA(coaTO); err != nil {
+			rep.CoAExited = false
 			addIncomplete(err.Error())
 		}
 	}
 
-	// 4. Stop Enforcer and wait for active tick.
+	// 4. Stop Enforcer and wait (bounded) for active tick.
 	if d.stopEnf != nil {
-		d.stopEnf()
+		if err := d.stopEnf(enfTO); err != nil {
+			rep.EnforcerExited = false
+			addIncomplete(err.Error())
+		}
 	}
 
-	// 5. Permanently close async Accounting flush gate and wait for active flushes.
+	// 5. Permanently close async Accounting flush gate and wait (bounded) for active flushes.
 	if d.shutAcct != nil {
 		if err := d.shutAcct(acctTO); err != nil {
+			rep.AccountingDrained = false
 			addIncomplete(err.Error())
 		}
 	}
 
-	// 6. Emit synchronous Accounting-Off (safe with closed async flush gate).
+	// 6. Emit synchronous Accounting-Off ONLY if no async accounting flush timed out.
 	if d.acctOff != nil {
-		d.acctOff()
+		if !rep.AccountingDrained {
+			rep.AccountingOff = portal.AccountingOffReport{
+				Status: portal.AcctOffPersistFailed,
+				Detail: "skipped synchronous Accounting-Off because an active accounting flush timed out",
+			}
+			addIncomplete(rep.AccountingOff.Detail)
+		} else {
+			offRep := d.acctOff(acctOffTO)
+			rep.AccountingOff = offRep
+			switch offRep.Status {
+			case portal.AcctOffDisabled, portal.AcctOffDelivered:
+				// Clean accounting-off outcome.
+			case portal.AcctOffPersistedPendingDelivery:
+				addIncomplete(fmt.Sprintf("Accounting-Off persisted pending delivery (id=%s): %v", offRep.EventID, offRep.Err))
+			default:
+				addIncomplete(fmt.Sprintf("Accounting-Off failed (%s): %s", offRep.Status, offRep.Detail))
+			}
+		}
 	}
 
-	// 7. Restore networking rules.
+	// 7. Restore networking rules ONLY if no network-mutating consumer may still be active.
+	networkConsumersUnsafe := !rep.HandlersExited || !rep.CoAExited || !rep.EnforcerExited
 	if d.cleanupNet != nil {
-		d.cleanupNet()
+		if networkConsumersUnsafe {
+			log.Printf("netpilot shutdown INCOMPLETE: skipping CleanupNetworking() while handler/CoA/enforcer may still be active (handlers=%v coa=%v enforcer=%v)",
+				rep.HandlersExited, rep.CoAExited, rep.EnforcerExited)
+		} else {
+			d.cleanupNet()
+			rep.NetworkCleaned = true
+		}
 	}
 
-	// 8. Close Store ONLY if all tracked in-flight consumers have exited cleanly.
-	if len(rep.IncompleteReasons) > 0 {
-		log.Printf("netpilot shutdown INCOMPLETE (%d unresolved boundary/ies); skipping Store.Close() to avoid closing store under active handlers/callbacks", len(rep.IncompleteReasons))
+	// 8. Close Store ONLY if ALL tracked in-flight consumers exited cleanly.
+	activeConsumersUnsafe := networkConsumersUnsafe || !rep.AccountingDrained
+	if activeConsumersUnsafe {
+		log.Printf("netpilot shutdown INCOMPLETE: skipping Store.Close() while tracked consumers may still be active (handlers=%v coa=%v enforcer=%v accounting=%v)",
+			rep.HandlersExited, rep.CoAExited, rep.EnforcerExited, rep.AccountingDrained)
 		rep.Clean = false
 		rep.StoreClosed = false
 		return rep
@@ -301,7 +361,7 @@ func runShutdown(d shutdownDeps) shutdownReport {
 		}
 		rep.StoreClosed = true
 	}
-	rep.Clean = true
+	rep.Clean = len(rep.IncompleteReasons) == 0
 	return rep
 }
 
@@ -437,6 +497,7 @@ func runMain() error {
 
 	shutOnce := sync.Once{}
 	shutDone := make(chan struct{})
+	var shutRep shutdownReport
 	doShutdown := func() {
 		shutOnce.Do(func() {
 			defer close(shutDone)
@@ -451,16 +512,20 @@ func runMain() error {
 				tlsDone:       tlsDone,
 				waitHandlers:  tracker.wait,
 				coaSrv:        coaSrv,
-				stopEnf:       srv.StopEnforcer,
+				stopEnf:       srv.StopEnforcerWithTimeout,
 				shutAcct:      srv.ShutdownAccountingWithTimeout,
-				acctOff:       func() { srv.EmitAccountingOnOff("Accounting-Off", 6) }, // CauseAdminReset
-				cleanupNet:    srv.CleanupNetworking,
-				closeStore:    store.Close,
+				acctOff: func(to time.Duration) portal.AccountingOffReport {
+					return srv.EmitAccountingOnOffReport("Accounting-Off", 6, to)
+				}, // CauseAdminReset
+				cleanupNet: srv.CleanupNetworking,
+				closeStore: store.Close,
 			})
+			shutRep = rep
 			if rep.Clean {
 				log.Printf("netpilot: shutdown complete; network rules restored and store closed")
 			} else {
-				log.Printf("netpilot: shutdown INCOMPLETE (%s); store_closed=%v", strings.Join(rep.IncompleteReasons, "; "), rep.StoreClosed)
+				log.Printf("netpilot: shutdown INCOMPLETE (%s); net_cleaned=%v store_closed=%v (exiting non-zero; OS exit terminates any remaining goroutines)",
+					strings.Join(rep.IncompleteReasons, "; "), rep.NetworkCleaned, rep.StoreClosed)
 			}
 		})
 	}
@@ -477,6 +542,9 @@ func runMain() error {
 	<-shutDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	if !shutRep.Clean {
+		return fmt.Errorf("incomplete shutdown: %s", strings.Join(shutRep.IncompleteReasons, "; "))
 	}
 	return nil
 }
