@@ -4,6 +4,8 @@ All notable changes to **NetPilot** are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-24
+
 ### Changed
 - **Reliability hardening across Wizard rollback, SQL atomicity, file metadata preservation, and Accounting Outbox durability:**
   - **Wizard package installation & partial-failure rollback (`netpilot-radius-bridge/freeradius_admin.go`):** Records package installation as `unknown` *before* invoking the package manager, treats both succeeded and failed `pkgMgr update` runs as non-reversible (`ok`/`unknown` on index/cache changes), hashes regular files with SHA-256 inside directory snapshots (detecting same-size content changes and edits outside the four backed-up target paths), preserves package-created defaults (including `preserveOnly` fallback if post-install snapshotting fails), never auto-uninstalls packages, and reports conservative `PackageStatus` (`not_needed`, `ok`, `partial`, `failed_no_observed_changes`, `unknown`) plus `UncertainOps`. Never sets `FullRollback` / `RolledBack` to `true` when package-manager or other irreversible/uncertain operations remain.
@@ -55,6 +57,11 @@ All notable changes to **NetPilot** are documented in this file.
 
 ### Removed
 - Removed FreeRADIUS server administration functions (`RunWizard`, `SyncFreeRADIUSConfig`, `EnsureSQLDictionary`, `EnsureChilliSpotDictionary`) and hardcoded `127.0.0.1` accounting/disconnect wrappers from `netpilot/internal/radius/radius.go` (moved to `netpilot-radius-bridge` or replaced by explicit `ClientConfig` calls).
+
+### Verified
+- Windows `go vet ./...` / `go test -count=1 ./...` (`11/11`), Linux Docker `go test -race -count=1 ./...` (`11/11`, zero races, incl. real compiled `netpilot --cleanup` subprocess test), 9 static `CGO_ENABLED=0` Linux cross-builds, zero external Go dependencies, and GitHub Actions CI `check`.
+- Real OpenWrt `25.12.6` (`x86_64`) SDK build (`make package/netpilot/compile V=s`): separate statically linked Core (`4.1M` `.apk`, `0` Bridge admin symbols) and Bridge (`1.3M` `.apk`) packages.
+- Live isolated OpenWrt `25.12.6` (`Linux 6.12.112 x86_64`) VM checks (`BusyBox ip` rule/route/blackhole/flush, `sysctl` `rp_filter` restore, `nft` PBR & `fw4 forward` hook cleanup, `uci` DHCP Option 114 preserving unrelated Option `6` + `dnsmasq reload`) and isolated `--cap-add=NET_ADMIN` Linux kernel check using the SDK-built `netpilot` binary verifying foreign root HTB/ingress qdiscs and filters survive `--cleanup`. *(Live `tc-tiny`/`kmod-sched-core` execution inside the offline OpenWrt VM remains deferred because no WAN feed was attached to the isolated test VM.)*
 
 ## [2.0.0] - 2026-12-22
 

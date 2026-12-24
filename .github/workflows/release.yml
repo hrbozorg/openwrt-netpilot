@@ -38,7 +38,7 @@ jobs:
       - name: Compute version
         id: ver
         run: |
-          RAW="${GITHUB_REF_NAME:-v2.0.0}"
+          RAW="${GITHUB_REF_NAME:-v2.0.1}"
           VER="${RAW#v}"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
       - name: Build .tar.gz and .ipk packages for all architectures

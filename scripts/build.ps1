@@ -10,7 +10,7 @@
     .\scripts\build.ps1 -SdkDir C:\openwrt-sdk
 #>
 param(
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.0.1",
     [string]$Release = "1",
     [string]$Arch = "all",
     [ValidateSet("all", "tar", "ipk", "apk")]
