@@ -1,6 +1,7 @@
 package radius
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -111,15 +112,27 @@ type deliveryOutcome struct {
 //   - Every mutating disk operation runs under db.WithDirLock and reloads the latest on-disk snapshot first,
 //     preventing separate processes (e.g. daemon and CLI) from clobbering each other's queued events.
 type AccountingOutbox struct {
-	mu         sync.Mutex
-	procMu     sync.Mutex
-	dir        string
-	maxEvents  int
-	sendFn     func(cfg ClientConfig, ev AccountingEvent) error
-	events     []AccountingEvent
-	state      AccountingState
-	nowFn      func() time.Time
-	saveHookFn func(stage, name string) error // test-only fault-injection hook
+	mu           sync.Mutex
+	procMu       sync.Mutex
+	dir          string
+	maxEvents    int
+	sendFn       func(cfg ClientConfig, ev AccountingEvent) error
+	customSendFn bool
+	sendCtxFn    func(ctx context.Context, cfg ClientConfig, ev AccountingEvent) error
+	events       []AccountingEvent
+	state        AccountingState
+	nowFn        func() time.Time
+	saveHookFn   func(stage, name string) error // test-only fault-injection hook
+}
+
+// EventDeliveryResult reports the exact persistence and acknowledgment state of a targeted delivery.
+type EventDeliveryResult struct {
+	Acked          bool  // true when the RADIUS server acknowledged the exact target event
+	Committed      bool  // true when the ACK/retry transition passed the journal commit point
+	Pending        bool  // true when the event remains pending delivery in the Outbox
+	AlreadyAbsent  bool  // true when the event was not found in the Outbox
+	MaterializeErr error // non-nil when ACK was durably journaled but target/cleanup fsync failed
+	Err            error
 }
 
 // NewAccountingOutbox opens (or recovers) the persistent Accounting Outbox inside dir.
@@ -155,8 +168,10 @@ func (o *AccountingOutbox) SetSendFunc(fn func(cfg ClientConfig, ev AccountingEv
 	defer o.mu.Unlock()
 	if fn == nil {
 		o.sendFn = SendAccountingEvent
+		o.customSendFn = false
 	} else {
 		o.sendFn = fn
+		o.customSendFn = true
 	}
 }
 
@@ -198,35 +213,64 @@ func reconcileStateFromEvents(state *AccountingState, events []AccountingEvent) 
 	}
 }
 
+func validateOutboxTxn(txn outboxTxn) error {
+	if txn.Version != 1 {
+		return fmt.Errorf("unsupported %s version %d", outboxTxnFileName, txn.Version)
+	}
+	if txn.Generation == 0 {
+		return fmt.Errorf("invalid %s generation 0", outboxTxnFileName)
+	}
+	if txn.Events == nil {
+		return fmt.Errorf("missing required events field in %s (gen=%d)", outboxTxnFileName, txn.Generation)
+	}
+	if txn.State.Version != 1 {
+		return fmt.Errorf("unsupported state version %d in %s (gen=%d)", txn.State.Version, outboxTxnFileName, txn.Generation)
+	}
+	if txn.State.Generation != txn.Generation {
+		return fmt.Errorf("generation mismatch in %s: txn=%d state=%d", outboxTxnFileName, txn.Generation, txn.State.Generation)
+	}
+	minEnqueued := txn.State.TotalAcked + uint64(len(txn.Events))
+	if txn.State.TotalEnqueued < minEnqueued {
+		return fmt.Errorf("inconsistent state counters in %s (gen=%d): total_enqueued=%d < total_acked=%d + pending=%d",
+			outboxTxnFileName, txn.Generation, txn.State.TotalEnqueued, txn.State.TotalAcked, len(txn.Events))
+	}
+	return nil
+}
+
 func (o *AccountingOutbox) loadLocked() error {
-	// Phase 0: if a committed write-ahead transaction journal exists, replay it first so
-	// accounting-outbox.json and accounting-state.json are restored to one consistent generation.
+	// Phase 0: if a write-ahead transaction journal exists, replay it ONLY if fully valid.
+	// Any empty, corrupt, truncated, unsupported, or inconsistent journal FAILS CLOSED so
+	// recovery never silently falls back to stale outbox/state files.
 	txnPath := filepath.Join(o.dir, outboxTxnFileName)
 	if tb, tErr := os.ReadFile(txnPath); tErr == nil {
-		if len(strings.TrimSpace(string(tb))) > 0 {
-			var txn outboxTxn
-			if jErr := json.Unmarshal(tb, &txn); jErr != nil {
-				if _, pErr := o.preserveCorruptLocked(txnPath, jErr); pErr != nil {
-					return fmt.Errorf("preserve corrupt %s: %w (original: %v)", outboxTxnFileName, pErr, jErr)
-				}
-			} else {
-				reconcileStateFromEvents(&txn.State, txn.Events)
-				if txn.Generation > txn.State.Generation {
-					txn.State.Generation = txn.Generation
-				}
-				if err := o.materializeLocked(txn.Events, txn.State); err != nil {
-					return fmt.Errorf("replay %s (gen=%d): %w", outboxTxnFileName, txn.Generation, err)
-				}
-				if err := o.removeTxnLocked(); err != nil {
-					log.Printf("netpilot radius outbox: warning removing replayed %s: %v", outboxTxnFileName, err)
-				}
-				o.events = txn.Events
-				o.state = txn.State
-				return nil
-			}
-		} else {
-			_ = os.Remove(txnPath)
+		if len(strings.TrimSpace(string(tb))) == 0 {
+			return fmt.Errorf("empty %s detected; refusing to delete journal or fall back to stale outbox files", outboxTxnFileName)
 		}
+		var txn outboxTxn
+		if jErr := json.Unmarshal(tb, &txn); jErr != nil {
+			backupPath, pErr := o.preserveCorruptLocked(txnPath, jErr)
+			if pErr != nil {
+				return fmt.Errorf("corrupt %s and failed to preserve backup: %w (original: %v)", outboxTxnFileName, pErr, jErr)
+			}
+			return fmt.Errorf("corrupt %s preserved at %s; refusing to fall back to stale outbox files: %v",
+				outboxTxnFileName, filepath.Base(backupPath), jErr)
+		}
+		if vErr := validateOutboxTxn(txn); vErr != nil {
+			return fmt.Errorf("invalid %s; refusing to fall back to stale outbox files: %w", outboxTxnFileName, vErr)
+		}
+		if txn.State.NextSeqBySess == nil {
+			txn.State.NextSeqBySess = map[string]uint64{}
+		}
+		reconcileStateFromEvents(&txn.State, txn.Events)
+		if err := o.materializeLocked(txn.Events, txn.State); err != nil {
+			return fmt.Errorf("replay %s (gen=%d): %w", outboxTxnFileName, txn.Generation, err)
+		}
+		if err := o.removeTxnLocked(); err != nil {
+			return fmt.Errorf("finalize replayed %s (gen=%d): %w", outboxTxnFileName, txn.Generation, err)
+		}
+		o.events = txn.Events
+		o.state = txn.State
+		return nil
 	} else if !errors.Is(tErr, os.ErrNotExist) {
 		return fmt.Errorf("read %s: %w", outboxTxnFileName, tErr)
 	}
@@ -299,6 +343,13 @@ func (o *AccountingOutbox) saveHook(stage, name string) error {
 	return nil
 }
 
+func (o *AccountingOutbox) syncDirLocked(label string) error {
+	if err := o.saveHook("dirsync", label); err != nil {
+		return err
+	}
+	return syncDir(o.dir)
+}
+
 func (o *AccountingOutbox) materializeLocked(events []AccountingEvent, state AccountingState) error {
 	if events == nil {
 		events = []AccountingEvent{}
@@ -309,6 +360,9 @@ func (o *AccountingOutbox) materializeLocked(events []AccountingEvent, state Acc
 	if err := o.saveJSONLocked(outboxStateFileName, state, 0600); err != nil {
 		return err
 	}
+	if err := o.syncDirLocked("targets"); err != nil {
+		return fmt.Errorf("fsync outbox directory after target materialization: %w", err)
+	}
 	return nil
 }
 
@@ -317,17 +371,23 @@ func (o *AccountingOutbox) removeTxnLocked() error {
 		return err
 	}
 	err := os.Remove(filepath.Join(o.dir, outboxTxnFileName))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return err
+	if dErr := o.syncDirLocked(outboxTxnFileName + ":remove"); dErr != nil {
+		return fmt.Errorf("fsync outbox directory after removing %s: %w", outboxTxnFileName, dErr)
+	}
+	return nil
 }
 
 // commitLocked atomically commits (events, state) across both accounting-outbox.json and
-// accounting-state.json using accounting-txn.json as the single POSIX commit point:
-//   - If writing/renaming accounting-txn.json fails, committed==false and neither file changed.
-//   - Once accounting-txn.json is atomically renamed, committed==true and the generation is
-//     durable even if materializing either target file fails; the next loadLocked() replays it.
+// accounting-state.json using accounting-txn.json + POSIX parent directory fsync:
+//  1. Write + fsync temp journal, atomically rename to accounting-txn.json.
+//  2. Fsync parent directory so the journal entry itself is crash-durable.
+//     If directory fsync fails AFTER rename, committed==true (uncertain/possibly durable)
+//     and accounting-txn.json is preserved — NEVER falsely reported as definitely uncommitted.
+//  3. Materialize accounting-outbox.json and accounting-state.json, then fsync parent dir.
+//  4. Remove accounting-txn.json, then fsync parent dir.
 func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState AccountingState) (committed bool, err error) {
 	if nextEvents == nil {
 		nextEvents = []AccountingEvent{}
@@ -343,17 +403,20 @@ func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState 
 	if wErr := o.saveJSONLocked(outboxTxnFileName, txn, 0600); wErr != nil {
 		return false, wErr
 	}
-	// Commit point reached: generation is now durably recorded in accounting-txn.json.
+	// From this point onward, accounting-txn.json has been renamed into place.
+	// Preserve the journal on any subsequent error and never report definitely uncommitted.
 	o.events = nextEvents
 	o.state = nextState
 
+	if dErr := o.syncDirLocked(outboxTxnFileName); dErr != nil {
+		return true, fmt.Errorf("journal %s renamed (gen=%d) but parent dir fsync failed (durability uncertain; journal preserved): %w", outboxTxnFileName, nextState.Generation, dErr)
+	}
+
 	if mErr := o.materializeLocked(nextEvents, nextState); mErr != nil {
-		// Retain accounting-txn.json so the next loadLocked() finishes materializing cleanly.
 		return true, fmt.Errorf("transaction committed (gen=%d) in %s, but materializing outbox files failed: %w", nextState.Generation, outboxTxnFileName, mErr)
 	}
 	if rErr := o.removeTxnLocked(); rErr != nil {
-		// Files are already materialized at nextState.Generation; replaying txn on next load is idempotent.
-		log.Printf("netpilot radius outbox: warning removing committed %s (gen=%d): %v", outboxTxnFileName, nextState.Generation, rErr)
+		return true, fmt.Errorf("transaction committed & materialized (gen=%d), but journal cleanup failed: %w", nextState.Generation, rErr)
 	}
 	return true, nil
 }
@@ -556,17 +619,56 @@ func (o *AccountingOutbox) Enqueue(ev AccountingEvent) (AccountingEvent, error) 
 // accepted, the accepted prefix is persisted atomically and returned alongside the error
 // so callers know exactly which events are durably stored. On disk/persistence failure,
 // (nil, err) is returned and in-memory state is not modified.
-func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEvent, error) {
-	if len(evs) == 0 {
-		return nil, nil
+func lockMutexContext(ctx context.Context, mu *sync.Mutex) error {
+	if ctx == nil {
+		mu.Lock()
+		return nil
 	}
-	o.mu.Lock()
+	for {
+		if mu.TryLock() {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		t := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+// EnqueueContext durably persists one event bounded by ctx across in-process mutex,
+// cross-process flock, reload, and atomic journal commit.
+// Returns (savedEvent, eventCommitted, err). eventCommitted==true means THIS EVENT
+// passed the journal rename (even if post-commit dir fsync or materialization returned
+// an error). If only OverflowCount was persisted because the queue was full,
+// eventCommitted is false.
+func (o *AccountingOutbox) EnqueueContext(ctx context.Context, ev AccountingEvent) (AccountingEvent, bool, error) {
+	saved, committed, err := o.enqueueBatchContext(ctx, []AccountingEvent{ev})
+	if len(saved) == 1 {
+		return saved[0], committed, err
+	}
+	return AccountingEvent{}, false, err
+}
+
+func (o *AccountingOutbox) enqueueBatchContext(ctx context.Context, evs []AccountingEvent) ([]AccountingEvent, bool, error) {
+	if len(evs) == 0 {
+		return nil, false, nil
+	}
+	if err := lockMutexContext(ctx, &o.mu); err != nil {
+		return nil, false, err
+	}
 	defer o.mu.Unlock()
 	now := o.nowFn()
 
 	var confirmed []AccountingEvent
+	var committed bool
 	var batchErr error
-	err := db.WithDirLock(o.dir, outboxLockFileName, func() error {
+	err := db.WithDirLockContext(ctx, o.dir, outboxLockFileName, func() error {
 		if err := o.loadLocked(); err != nil {
 			return err
 		}
@@ -596,7 +698,8 @@ func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEven
 		}
 
 		if eventsChanged || stateChanged {
-			committed, cErr := o.commitLocked(nextEvents, nextState)
+			var cErr error
+			committed, cErr = o.commitLocked(nextEvents, nextState)
 			if committed {
 				confirmed = localConfirmed
 			}
@@ -604,6 +707,7 @@ func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEven
 				return cErr
 			}
 		} else {
+			committed = true
 			confirmed = localConfirmed
 		}
 		return nil
@@ -611,11 +715,16 @@ func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEven
 	if err != nil {
 		if len(confirmed) > 0 {
 			// Batch IS durably committed in accounting-txn.json; never report as fully uncommitted.
-			return confirmed, err
+			return confirmed, committed, err
 		}
-		return nil, err
+		return nil, committed, err
 	}
-	return confirmed, batchErr
+	return confirmed, committed, batchErr
+}
+
+func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEvent, error) {
+	saved, _, err := o.enqueueBatchContext(context.Background(), evs)
+	return saved, err
 }
 
 // ProcessDue attempts to deliver due events while enforcing strict per-session FIFO ordering.
@@ -813,132 +922,208 @@ func (o *AccountingOutbox) ContainsEvent(id string) bool {
 	return found
 }
 
-// TryProcessEvent attempts to deliver ONE specific persisted event (by exact ID) within a
-// bounded timeout without blocking indefinitely behind another ProcessDue worker holding procMu.
-// Returns (acked, stillPending, err). When procMu cannot be acquired within timeout, returns
-// (false, true, err) so shutdown callers never hang indefinitely or falsely claim delivery.
+func eventSessionKey(ev AccountingEvent) string {
+	if ev.SessionID == "" {
+		return "_nas_"
+	}
+	return ev.SessionID
+}
+
+// TryProcessEvent delivers events for targetID's session key in STRICT FIFO order (including
+// _nas_ lifecycle events Accounting-On / Accounting-Off) up to timeout without blocking
+// indefinitely behind another worker holding procMu or the directory lock.
 func (o *AccountingOutbox) TryProcessEvent(cfg ClientConfig, targetID string, timeout time.Duration) (acked bool, pending bool, err error) {
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	res := o.TryProcessEventContext(ctx, cfg, targetID)
+	if res.AlreadyAbsent {
+		return false, false, nil
+	}
+	if res.Acked && res.Committed {
+		return true, false, res.MaterializeErr
+	}
+	return false, res.Pending, res.Err
+}
+
+// TryProcessEventContext delivers events for targetID's ordering key in STRICT FIFO order
+// within the shared ctx deadline across procMu, o.mu, dir-lock, DNS/UDP (single attempt per
+// event), and journal commit. It NEVER bypasses older pending NAS lifecycle events.
+func (o *AccountingOutbox) TryProcessEventContext(ctx context.Context, cfg ClientConfig, targetID string) EventDeliveryResult {
 	if targetID == "" {
-		return false, false, fmt.Errorf("missing target event ID")
+		return EventDeliveryResult{Err: fmt.Errorf("missing target event ID")}
 	}
-	deadline := time.Now().Add(timeout)
-	acquired := false
-	if timeout <= 0 {
-		acquired = o.procMu.TryLock()
-	} else {
-		for {
-			if o.procMu.TryLock() {
-				acquired = true
-				break
-			}
-			if time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lockMutexContext(ctx, &o.procMu); err != nil {
+		return EventDeliveryResult{
+			Pending: true,
+			Err:     fmt.Errorf("outbox delivery worker busy; event %s remains persisted pending delivery: %w", targetID, err),
 		}
-	}
-	if !acquired {
-		return false, true, fmt.Errorf("outbox delivery worker busy; event %s remains persisted pending delivery", targetID)
 	}
 	defer o.procMu.Unlock()
 
-	var target AccountingEvent
-	var found bool
-	var sendFn func(ClientConfig, AccountingEvent) error
-	o.mu.Lock()
-	sendFn = o.sendFn
-	loadErr := db.WithDirLock(o.dir, outboxLockFileName, func() error {
-		if lErr := o.loadLocked(); lErr != nil {
-			return lErr
+	for {
+		if err := ctx.Err(); err != nil {
+			return EventDeliveryResult{Pending: true, Err: fmt.Errorf("delivery deadline expired before delivering %s: %w", targetID, err)}
 		}
-		for _, ev := range o.events {
-			if ev.ID == targetID {
-				target = ev
-				found = true
-				break
-			}
-		}
-		return nil
-	})
-	o.mu.Unlock()
-	if loadErr != nil {
-		return false, true, loadErr
-	}
-	if !found {
-		return false, false, nil
-	}
 
-	// Cap per-attempt timeout to remaining shutdown budget when timeout > 0.
-	sendCfg := cfg
-	if timeout > 0 {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return false, true, fmt.Errorf("delivery deadline expired before sending event %s", targetID)
+		// Load target and find oldest pending event for the same ordering key (strict FIFO).
+		var head AccountingEvent
+		var targetFound bool
+		var sendFn func(ClientConfig, AccountingEvent) error
+		var customSendFn bool
+		var sendCtxFn func(context.Context, ClientConfig, AccountingEvent) error
+		if err := lockMutexContext(ctx, &o.mu); err != nil {
+			return EventDeliveryResult{Pending: true, Err: err}
 		}
-		if sendCfg.Timeout <= 0 || sendCfg.Timeout > rem {
-			sendCfg.Timeout = rem
+		sendFn = o.sendFn
+		customSendFn = o.customSendFn
+		sendCtxFn = o.sendCtxFn
+		loadErr := db.WithDirLockContext(ctx, o.dir, outboxLockFileName, func() error {
+			if lErr := o.loadLocked(); lErr != nil {
+				return lErr
+			}
+			var targetKey string
+			for _, ev := range o.events {
+				if ev.ID == targetID {
+					targetFound = true
+					targetKey = eventSessionKey(ev)
+					break
+				}
+			}
+			if !targetFound {
+				return nil
+			}
+			for _, ev := range o.events {
+				if eventSessionKey(ev) == targetKey {
+					head = ev
+					break
+				}
+			}
+			return nil
+		})
+		o.mu.Unlock()
+		if loadErr != nil {
+			return EventDeliveryResult{Pending: true, Err: loadErr}
 		}
-		sendCfg.Retries = 0
-	}
+		if !targetFound {
+			return EventDeliveryResult{AlreadyAbsent: true}
+		}
 
-	sendTime := o.now()
-	sendErr := sendFn(sendCfg, target)
-
-	o.mu.Lock()
-	persistErr := db.WithDirLock(o.dir, outboxLockFileName, func() error {
-		if lErr := o.loadLocked(); lErr != nil {
-			return lErr
-		}
-		nextEvents := append([]AccountingEvent(nil), o.events...)
-		nextState := cloneState(o.state)
-		idx := -1
-		for i := range nextEvents {
-			if nextEvents[i].ID == targetID {
-				idx = i
-				break
+		// Perform strictly ONE attempt bounded by the shared ctx deadline.
+		sendCfg := cfg
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return EventDeliveryResult{Pending: true, Err: fmt.Errorf("delivery deadline expired before sending event %s", head.ID)}
+			}
+			if sendCfg.Timeout <= 0 || sendCfg.Timeout > rem {
+				sendCfg.Timeout = rem
 			}
 		}
-		if target.Attempts >= 1 {
-			nextState.TotalRetries++
-		}
-		nextState.LastSentAt = sendTime.Format(time.RFC3339)
-		if sendErr == nil {
-			nextState.TotalAcked++
-			nextState.LastAckAt = sendTime.Format(time.RFC3339)
-			nextState.LastError = ""
-			switch target.StatusType {
-			case "Accounting-On":
-				nextState.LastOnAt = sendTime.Format(time.RFC3339)
-			case "Accounting-Off":
-				nextState.LastOffAt = sendTime.Format(time.RFC3339)
-			}
-			if idx >= 0 {
-				nextEvents = append(nextEvents[:idx], nextEvents[idx+1:]...)
-			}
+		sendTime := o.now()
+		var sendErr error
+		if sendCtxFn != nil {
+			sendErr = sendCtxFn(ctx, sendCfg, head)
+		} else if customSendFn && sendFn != nil {
+			sendErr = sendFn(sendCfg, head)
 		} else {
-			backoff := outboxBackoff(target.Attempts + 1)
-			nextState.LastError = fmt.Sprintf("%s (%s): %v", target.StatusType, target.SessionID, sendErr)
-			if idx >= 0 {
-				nextEvents[idx].Attempts++
-				nextEvents[idx].LastError = sendErr.Error()
-				nextEvents[idx].NextRetryAt = sendTime.Add(backoff).Format(time.RFC3339)
+			sendErr = SendAccountingEventContext(ctx, sendCfg, head, true)
+		}
+
+		// Persist ACK or retry metadata using the remaining context budget (with a short fallback
+		// only if ctx was already canceled? No — honor the shared shutdown deadline strictly!).
+		var committed bool
+		if err := lockMutexContext(ctx, &o.mu); err != nil {
+			if sendErr == nil && head.ID == targetID {
+				return EventDeliveryResult{Acked: true, Committed: false, Pending: true, Err: fmt.Errorf("event %s acknowledged by server, but ACK lock timed out: %w", targetID, err)}
+			}
+			return EventDeliveryResult{Pending: true, Err: err}
+		}
+		persistErr := db.WithDirLockContext(ctx, o.dir, outboxLockFileName, func() error {
+			if lErr := o.loadLocked(); lErr != nil {
+				return lErr
+			}
+			nextEvents := append([]AccountingEvent(nil), o.events...)
+			nextState := cloneState(o.state)
+			idx := -1
+			for i := range nextEvents {
+				if nextEvents[i].ID == head.ID {
+					idx = i
+					break
+				}
+			}
+			if head.Attempts >= 1 {
+				nextState.TotalRetries++
+			}
+			nextState.LastSentAt = sendTime.Format(time.RFC3339)
+			if sendErr == nil {
+				nextState.TotalAcked++
+				nextState.LastAckAt = sendTime.Format(time.RFC3339)
+				nextState.LastError = ""
+				switch head.StatusType {
+				case "Accounting-On":
+					nextState.LastOnAt = sendTime.Format(time.RFC3339)
+				case "Accounting-Off":
+					nextState.LastOffAt = sendTime.Format(time.RFC3339)
+				}
+				if idx >= 0 {
+					nextEvents = append(nextEvents[:idx], nextEvents[idx+1:]...)
+				}
+			} else {
+				backoff := outboxBackoff(head.Attempts + 1)
+				nextState.LastError = fmt.Sprintf("%s (%s): %v", head.StatusType, head.SessionID, sendErr)
+				if idx >= 0 {
+					nextEvents[idx].Attempts++
+					nextEvents[idx].LastError = sendErr.Error()
+					nextEvents[idx].NextRetryAt = sendTime.Add(backoff).Format(time.RFC3339)
+				}
+			}
+			var cErr error
+			committed, cErr = o.commitLocked(nextEvents, nextState)
+			return cErr
+		})
+		o.mu.Unlock()
+
+		if sendErr != nil {
+			if head.ID != targetID {
+				return EventDeliveryResult{
+					Pending:   true,
+					Committed: committed,
+					Err:       fmt.Errorf("blocked behind older %s event (%s); preserving strict NAS FIFO order: %v", head.StatusType, head.ID, sendErr),
+				}
+			}
+			return EventDeliveryResult{Pending: true, Committed: committed, Err: sendErr}
+		}
+
+		// Head event was acknowledged by the RADIUS server.
+		if head.ID == targetID {
+			if committed {
+				return EventDeliveryResult{
+					Acked:          true,
+					Committed:      true,
+					Pending:        false,
+					MaterializeErr: persistErr,
+				}
+			}
+			return EventDeliveryResult{
+				Acked:     true,
+				Committed: false,
+				Pending:   true,
+				Err:       fmt.Errorf("event %s acknowledged by server, but ACK commit failed: %w", targetID, persistErr),
 			}
 		}
-		_, cErr := o.commitLocked(nextEvents, nextState)
-		return cErr
-	})
-	o.mu.Unlock()
 
-	if sendErr != nil {
-		if persistErr != nil {
-			return false, true, fmt.Errorf("%v (also failed persisting retry state: %v)", sendErr, persistErr)
+		// An older event ahead of targetID succeeded; if committing its removal failed, stop safely.
+		if persistErr != nil && !committed {
+			return EventDeliveryResult{Pending: true, Err: fmt.Errorf("failed committing ack for older event %s: %w", head.ID, persistErr)}
 		}
-		return false, true, sendErr
 	}
-	if persistErr != nil {
-		return false, true, fmt.Errorf("event %s delivered but failed persisting ack state: %w", targetID, persistErr)
-	}
-	return true, false, nil
 }
 
 // EnqueueAndSend durably enqueues ev first, then immediately tries to deliver due events.

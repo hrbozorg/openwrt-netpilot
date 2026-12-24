@@ -128,7 +128,7 @@ type shutdownDeps struct {
 	stopEnf        func(time.Duration) error
 	shutAcct       func(time.Duration) error
 	acctOff        func(time.Duration) portal.AccountingOffReport
-	cleanupNet     func()
+	cleanupNet     func() error
 	closeStore     func() error
 	httpTimeout    time.Duration
 	handlerTimeout time.Duration
@@ -323,6 +323,8 @@ func runShutdown(d shutdownDeps) shutdownReport {
 			switch offRep.Status {
 			case portal.AcctOffDisabled, portal.AcctOffDelivered:
 				// Clean accounting-off outcome.
+			case portal.AcctOffDeliveredPendingMaterialize:
+				addIncomplete(fmt.Sprintf("Accounting-Off delivered & ACK journaled (id=%s), but target-file materialization incomplete: %v", offRep.EventID, offRep.Err))
 			case portal.AcctOffPersistedPendingDelivery:
 				addIncomplete(fmt.Sprintf("Accounting-Off persisted pending delivery (id=%s): %v", offRep.EventID, offRep.Err))
 			default:
@@ -337,8 +339,10 @@ func runShutdown(d shutdownDeps) shutdownReport {
 		if networkConsumersUnsafe {
 			log.Printf("netpilot shutdown INCOMPLETE: skipping CleanupNetworking() while handler/CoA/enforcer may still be active (handlers=%v coa=%v enforcer=%v)",
 				rep.HandlersExited, rep.CoAExited, rep.EnforcerExited)
+		} else if cErr := d.cleanupNet(); cErr != nil {
+			rep.NetworkCleaned = false
+			addIncomplete(fmt.Sprintf("network cleanup incomplete: %v", cErr))
 		} else {
-			d.cleanupNet()
 			rep.NetworkCleaned = true
 		}
 	}

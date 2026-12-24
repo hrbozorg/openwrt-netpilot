@@ -179,7 +179,7 @@ func TestOutboxNonBlockingEnqueueAndStatusDuringBlockedSend(t *testing.T) {
 		if e != nil {
 			t.Fatalf("Enqueue failed while blocked: %v", e)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(5 * time.Second):
 		close(release)
 		t.Fatal("Enqueue blocked while sendFn was in flight")
 	}

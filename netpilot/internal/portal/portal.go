@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -1606,17 +1607,26 @@ func (s *Server) isDisabled() bool {
 
 // CleanupNetworking removes all NetPilot firewall chains/tables, foreign table hooks,
 // PBR ip rules/tables, NetPilot tc qdiscs, and DHCP Option 114 without needing SQLite.
-func CleanupNetworking(ifaces []string) {
-	pbr.CleanupAll()
-	tc.CleanupAll(ifaces)
-	_ = uci.SyncDHCPCaptiveOption114("", false)
+// Every underlying command uses a bounded timeout, and failures are joined and returned.
+func CleanupNetworking(ifaces []string) error {
+	var errs []error
+	if err := pbr.CleanupAll(); err != nil {
+		errs = append(errs, fmt.Errorf("pbr cleanup: %w", err))
+	}
+	if err := tc.CleanupAll(ifaces); err != nil {
+		errs = append(errs, fmt.Errorf("tc/nft cleanup: %w", err))
+	}
+	if err := uci.SyncDHCPCaptiveOption114("", false); err != nil {
+		errs = append(errs, fmt.Errorf("dhcp option114 cleanup: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
 // CleanupNetworking stops enforcement races and restores router networking to its pre-NetPilot state.
-func (s *Server) CleanupNetworking() {
+func (s *Server) CleanupNetworking() error {
 	s.cleanupMu.Lock()
 	defer s.cleanupMu.Unlock()
-	CleanupNetworking(s.effectiveIfaces())
+	return CleanupNetworking(s.effectiveIfaces())
 }
 
 func (s *Server) StartEnforcer(interval time.Duration) {

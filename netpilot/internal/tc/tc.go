@@ -1,6 +1,8 @@
 package tc
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -8,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -928,36 +931,58 @@ func ShouldDeleteIngress(filterShowOut string) bool {
 	return strings.Contains(low, "pref 10 ") && strings.Contains(low, "01bd")
 }
 
+const cleanupCmdTimeout = 3 * time.Second
+
+func runCleanupCmd(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
 // CleanupAll removes the `inet netpilot` nftables table (all portal, quota, block, accounting, and PBR chains/sets),
 // removes NetPilot-owned `tc` qdiscs on the given interfaces, and clears NetPilot-tagged legacy iptables rules.
-func CleanupAll(ifaces []string) {
+// Every command runs with a bounded timeout, and failures are joined and returned.
+func CleanupAll(ifaces []string) error {
 	InvalidateCache()
 
+	var errs []error
 	if _, err := exec.LookPath("tc"); err == nil {
 		for _, ifc := range ifaces {
 			ifc = strings.TrimSpace(ifc)
 			if ifc == "" {
 				continue
 			}
-			if out, err := exec.Command("tc", "class", "show", "dev", ifc).Output(); err == nil {
-				if ShouldDeleteRootHTB(string(out)) {
-					_ = exec.Command("tc", "qdisc", "del", "dev", ifc, "root").Run()
+			if out, err := runCleanupCmd("tc", "class", "show", "dev", ifc); err != nil {
+				errs = append(errs, fmt.Errorf("tc class show dev %s: %w", ifc, err))
+			} else if ShouldDeleteRootHTB(string(out)) {
+				if _, dErr := runCleanupCmd("tc", "qdisc", "del", "dev", ifc, "root"); dErr != nil {
+					errs = append(errs, fmt.Errorf("tc qdisc del dev %s root: %w", ifc, dErr))
 				}
 			}
-			if out, err := exec.Command("tc", "filter", "show", "dev", ifc, "parent", "ffff:").Output(); err == nil {
-				if ShouldDeleteIngress(string(out)) {
-					_ = exec.Command("tc", "qdisc", "del", "dev", ifc, "ingress").Run()
+			if out, err := runCleanupCmd("tc", "filter", "show", "dev", ifc, "parent", "ffff:"); err != nil {
+				errs = append(errs, fmt.Errorf("tc filter show dev %s ingress: %w", ifc, err))
+			} else if ShouldDeleteIngress(string(out)) {
+				if _, dErr := runCleanupCmd("tc", "qdisc", "del", "dev", ifc, "ingress"); dErr != nil {
+					errs = append(errs, fmt.Errorf("tc qdisc del dev %s ingress: %w", ifc, dErr))
 				}
 			}
 		}
 	}
 
 	if _, err := exec.LookPath("nft"); err == nil {
-		_ = exec.Command("nft", "delete", "table", "inet", "netpilot").Run()
+		if out, err := runCleanupCmd("nft", "delete", "table", "inet", "netpilot"); err != nil {
+			// Ignore "No such file or directory" when the table was already absent.
+			low := strings.ToLower(string(out) + err.Error())
+			if !strings.Contains(low, "no such file") && !strings.Contains(low, "does not exist") {
+				errs = append(errs, fmt.Errorf("nft delete table inet netpilot: %w", err))
+			}
+		}
 	}
 
 	if _, err := exec.LookPath("iptables"); err == nil {
-		if out, err := exec.Command("iptables", "-t", "nat", "-S", "PREROUTING").Output(); err == nil {
+		if out, err := runCleanupCmd("iptables", "-t", "nat", "-S", "PREROUTING"); err != nil {
+			errs = append(errs, fmt.Errorf("iptables -t nat -S PREROUTING: %w", err))
+		} else {
 			for _, line := range strings.Split(string(out), "\n") {
 				line = strings.TrimSpace(line)
 				if strings.HasPrefix(line, "-A PREROUTING ") && strings.Contains(line, `--comment "netpilot"`) {
@@ -965,9 +990,12 @@ func CleanupAll(ifaces []string) {
 					for i := range args {
 						args[i] = strings.Trim(args[i], `"`)
 					}
-					_ = exec.Command("iptables", args...).Run()
+					if _, dErr := runCleanupCmd("iptables", args...); dErr != nil {
+						errs = append(errs, fmt.Errorf("iptables delete rule: %w", dErr))
+					}
 				}
 			}
 		}
 	}
+	return errors.Join(errs...)
 }

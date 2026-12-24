@@ -504,10 +504,11 @@ func (s *Server) ShutdownAccountingWithTimeout(timeout time.Duration) error {
 type AccountingOffStatus string
 
 const (
-	AcctOffDisabled                 AccountingOffStatus = "disabled"
-	AcctOffDelivered                AccountingOffStatus = "delivered"
-	AcctOffPersistedPendingDelivery AccountingOffStatus = "persisted_pending_delivery"
-	AcctOffPersistFailed            AccountingOffStatus = "persist_failed"
+	AcctOffDisabled                    AccountingOffStatus = "disabled"
+	AcctOffDelivered                   AccountingOffStatus = "delivered"
+	AcctOffDeliveredPendingMaterialize AccountingOffStatus = "delivered_pending_materialize"
+	AcctOffPersistedPendingDelivery    AccountingOffStatus = "persisted_pending_delivery"
+	AcctOffPersistFailed               AccountingOffStatus = "persist_failed"
 )
 
 // AccountingOffReport separates durable enqueue outcome from actual server acknowledgment.
@@ -528,8 +529,8 @@ func (s *Server) EmitAccountingOnOff(statusType string, cause uint32) {
 }
 
 // EmitAccountingOnOffReport durably enqueues an Accounting-On/Off event with a stable ID and
-// attempts bounded delivery of THAT exact event without blocking indefinitely behind another
-// ProcessDue worker or trusting unrelated ProcessDue return values.
+// attempts bounded delivery under ONE shared deadline covering locks, journal commit, DNS/UDP
+// (single attempt), and ACK persistence while preserving strict _nas_ FIFO ordering.
 func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, timeout time.Duration) AccountingOffReport {
 	s.mu.RLock()
 	enabled := s.RadiusAcctOnOff
@@ -541,6 +542,9 @@ func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, time
 	if timeout <= 0 {
 		timeout = defaultAcctOffDeliveryTimeout
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	cfg := s.radiusClientConfig()
 	ob := s.ensureOutbox()
 	nasIP, _ := cfg.EffectiveNASIP(true)
@@ -588,37 +592,66 @@ func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, time
 	if statusType != "Accounting-Off" {
 		_ = s.flushDeferredAccounting(ob)
 	}
-	if _, err := ob.Enqueue(ev); err != nil {
+	saved, enqCommitted, enqErr := ob.EnqueueContext(ctx, ev)
+	if !enqCommitted {
 		if statusType == "Accounting-Off" {
-			detail := fmt.Sprintf("Accounting-Off (id=%s) NOT durably stored: %v", evID, err)
+			detail := fmt.Sprintf("Accounting-Off (id=%s) NOT durably stored: %v", evID, enqErr)
 			s.recordEvent("error", "radius", detail)
 			log.Printf("netpilot radius acct: ERROR %s", detail)
-			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: detail, Err: err}
+			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: detail, Err: enqErr}
 		}
-		if defErr := s.deferAccountingEvent(ev, err); defErr != nil {
-			s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (REJECTED; NOT buffered: %v)", statusType, err, defErr))
-			log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v (REJECTED; NOT buffered: %v)", statusType, err, defErr)
-			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: defErr.Error(), Err: fmt.Errorf("%w: %v", err, defErr)}
+		if defErr := s.deferAccountingEvent(ev, enqErr); defErr != nil {
+			s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (REJECTED; NOT buffered: %v)", statusType, enqErr, defErr))
+			log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v (REJECTED; NOT buffered: %v)", statusType, enqErr, defErr)
+			return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: defErr.Error(), Err: fmt.Errorf("%w: %v", enqErr, defErr)}
 		}
-		s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (deferred in memory; NOT crash-safe until Outbox recovers)", statusType, err))
-		log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v", statusType, err)
-		return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: "deferred in memory only; NOT durably stored", Err: err}
+		s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (deferred in memory; NOT crash-safe until Outbox recovers)", statusType, enqErr))
+		log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v", statusType, enqErr)
+		return AccountingOffReport{Status: AcctOffPersistFailed, EventID: evID, Detail: "deferred in memory only; NOT durably stored", Err: enqErr}
+	}
+	targetID := saved.ID
+	if targetID == "" {
+		targetID = evID
+	}
+	if enqErr != nil {
+		// Journal commit ALREADY succeeded — never misclassify as persist_failed!
+		detail := fmt.Sprintf("%s (id=%s) durably journaled, pending delivery (materialization incomplete: %v)", statusType, targetID, enqErr)
+		s.recordEvent("warn", "radius", detail)
+		log.Printf("netpilot radius acct: WARN %s", detail)
+		return AccountingOffReport{
+			Status:  AcctOffPersistedPendingDelivery,
+			EventID: targetID,
+			Detail:  detail,
+			Err:     enqErr,
+		}
 	}
 
-	// Verify delivery of THIS EXACT event ID (never assume delivery from ProcessDue err == nil).
-	acked, pending, sendErr := ob.TryProcessEvent(cfg, ev.ID, timeout)
-	if acked && !pending {
-		return AccountingOffReport{Status: AcctOffDelivered, EventID: ev.ID, Detail: statusType + " acknowledged by server"}
+	// Deliver in strict _nas_ FIFO order under the remaining shared ctx deadline.
+	res := ob.TryProcessEventContext(ctx, cfg, targetID)
+	if res.Acked && res.Committed {
+		if res.MaterializeErr != nil {
+			detail := fmt.Sprintf("%s (id=%s) acknowledged by server and ACK journaled, but target-file materialization incomplete: %v", statusType, targetID, res.MaterializeErr)
+			s.recordEvent("warn", "radius", detail)
+			log.Printf("netpilot radius acct: WARN %s", detail)
+			return AccountingOffReport{
+				Status:  AcctOffDeliveredPendingMaterialize,
+				EventID: targetID,
+				Detail:  detail,
+				Err:     res.MaterializeErr,
+			}
+		}
+		return AccountingOffReport{Status: AcctOffDelivered, EventID: targetID, Detail: statusType + " acknowledged by server"}
 	}
+	sendErr := res.Err
 	if sendErr == nil {
-		sendErr = fmt.Errorf("%s (id=%s) remains pending delivery in outbox", statusType, ev.ID)
+		sendErr = fmt.Errorf("%s (id=%s) remains pending delivery in outbox", statusType, targetID)
 	}
-	detail := fmt.Sprintf("%s (id=%s) durably persisted, pending delivery: %v", statusType, ev.ID, sendErr)
+	detail := fmt.Sprintf("%s (id=%s) durably persisted, pending delivery: %v", statusType, targetID, sendErr)
 	s.recordEvent("warn", "radius", detail)
 	log.Printf("netpilot radius acct: WARN %s", detail)
 	return AccountingOffReport{
 		Status:  AcctOffPersistedPendingDelivery,
-		EventID: ev.ID,
+		EventID: targetID,
 		Detail:  detail,
 		Err:     sendErr,
 	}

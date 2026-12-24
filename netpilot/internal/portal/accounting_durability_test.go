@@ -1,7 +1,11 @@
 package portal
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -690,4 +694,131 @@ func TestAccountingOffDeliveryAndFailureSemantics(t *testing.T) {
 			t.Fatalf("expected OverflowCount=1, got %d", ob.Status().OverflowCount)
 		}
 	})
+
+	t.Run("dir_lock_held_bounds_accounting_off_and_reports_persist_failed", func(t *testing.T) {
+		store, err := db.Open(filepath.Join(t.TempDir(), "acctoff-lock.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		ob, err := radius.NewAccountingOutbox(store.Dir(), 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := NewServer(store, []string{"br-lan"}, "strong-acctoff-secret-4", t.TempDir())
+		srv.Mode = "captive_portal"
+		srv.RadiusMode = "external"
+		srv.RadiusAcctOnOff = true
+		srv.Outbox = ob
+
+		locked := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		go func() {
+			_ = db.WithDirLock(store.Dir(), ".accounting-outbox.lock", func() error {
+				close(locked)
+				<-release
+				return nil
+			})
+		}()
+		<-locked
+
+		start := time.Now()
+		rep := srv.EmitAccountingOnOffReport("Accounting-Off", 6, 80*time.Millisecond)
+		if rep.Status != AcctOffPersistFailed || rep.Err == nil {
+			t.Fatalf("expected persist_failed when dir lock timed out, got %+v", rep)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("EmitAccountingOnOffReport exceeded budget while dir lock held: %s", elapsed)
+		}
+	})
+}
+
+func TestBackupAccountingSnapshotConsistency(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "bkp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ob, err := radius.NewAccountingOutbox(store.Dir(), 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(store, []string{"br-lan"}, "strong-bkp-secret-01", t.TempDir())
+	srv.Outbox = ob
+	srv.DisableAuth = true
+
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	// Concurrent writer continuously advancing outbox generations.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _ = ob.Enqueue(radius.AccountingEvent{
+				ID: "bk-" + jsonInt(i), SessionID: "s-" + jsonInt(i%4), StatusType: "Start", EventTime: int64(i + 1),
+			})
+		}
+		close(stopCh)
+	}()
+
+	// Repeatedly capture backups concurrently and verify each archive has consistent generations.
+	checked := 0
+	for {
+		select {
+		case <-stopCh:
+			wg.Wait()
+			if checked == 0 {
+				t.Fatal("expected at least one backup checked")
+			}
+			return
+		default:
+		}
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/backup", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("backup failed: %d %s", rec.Code, rec.Body.String())
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := tar.NewReader(gr)
+		files := map[string][]byte{}
+		for {
+			hdr, tErr := tr.Next()
+			if tErr == io.EOF {
+				break
+			}
+			if tErr != nil {
+				t.Fatal(tErr)
+			}
+			data, _ := io.ReadAll(tr)
+			files[hdr.Name] = data
+		}
+		_ = gr.Close()
+
+		// If accounting-txn.json is absent, state.TotalEnqueued must satisfy >= TotalAcked + len(events).
+		if _, hasTxn := files["accounting-txn.json"]; !hasTxn {
+			if eb, ok := files["accounting-outbox.json"]; ok {
+				if sb, ok2 := files["accounting-state.json"]; ok2 {
+					var evs []radius.AccountingEvent
+					var st radius.AccountingState
+					if err := json.Unmarshal(eb, &evs); err != nil {
+						t.Fatal(err)
+					}
+					if err := json.Unmarshal(sb, &st); err != nil {
+						t.Fatal(err)
+					}
+					if st.TotalEnqueued < st.TotalAcked+uint64(len(evs)) {
+						t.Fatalf("inconsistent backup snapshot: total_enqueued=%d total_acked=%d pending=%d",
+							st.TotalEnqueued, st.TotalAcked, len(evs))
+					}
+					checked++
+				}
+			}
+		} else {
+			checked++
+		}
+	}
 }

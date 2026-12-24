@@ -1,7 +1,9 @@
 package pbr
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -612,18 +615,30 @@ func deleteCommentedRules(chain, needle string) {
 	deleteCommentedRulesInTable("netpilot", chain, needle)
 }
 
-func deleteCommentedRulesInTable(table, chain, needle string) {
-	out, err := exec.Command("nft", "-a", "list", "chain", "inet", table, chain).Output()
+const cleanupCmdTimeout = 3 * time.Second
+
+func runCleanupCmd(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+func deleteCommentedRulesInTable(table, chain, needle string) []error {
+	out, err := runCleanupCmd("nft", "-a", "list", "chain", "inet", table, chain)
 	if err != nil {
-		return
+		return []error{fmt.Errorf("nft list chain inet %s %s: %w", table, chain, err)}
 	}
+	var errs []error
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.Contains(line, needle) {
 			if m := pbrHandleRe.FindStringSubmatch(line); len(m) == 2 {
-				_ = exec.Command("nft", "delete", "rule", "inet", table, chain, "handle", m[1]).Run()
+				if _, dErr := runCleanupCmd("nft", "delete", "rule", "inet", table, chain, "handle", m[1]); dErr != nil {
+					errs = append(errs, fmt.Errorf("nft delete rule inet %s %s handle %s: %w", table, chain, m[1], dErr))
+				}
 			}
 		}
 	}
+	return errs
 }
 
 type netPilotRule struct {
@@ -720,30 +735,40 @@ func findChainsWithMarker(tableOut, needle string) []string {
 
 // CleanupAll removes NetPilot hooks in foreign nftables tables (`fw4`, `passwall`, `passwall2`),
 // deletes NetPilot-owned `ip rule` entries and flushes their routing tables, and restores saved `rp_filter` values.
-func CleanupAll() {
+// Every command runs with a bounded timeout, and failures are joined and returned.
+func CleanupAll() error {
 	routeMu.Lock()
 	defer routeMu.Unlock()
 
+	var errs []error
 	if _, err := exec.LookPath("nft"); err == nil {
-		deleteCommentedRulesInTable("fw4", "forward", `"np_pbr_fwd"`)
+		errs = append(errs, deleteCommentedRulesInTable("fw4", "forward", `"np_pbr_fwd"`)...)
 		for _, tbl := range []string{"passwall", "passwall2"} {
-			tOut, err := exec.Command("nft", "list", "table", "inet", tbl).Output()
+			tOut, err := runCleanupCmd("nft", "list", "table", "inet", tbl)
 			if err != nil {
-				continue
+				continue // optional passwall/passwall2 table not present
 			}
 			for _, ch := range findChainsWithMarker(string(tOut), `"np_pbr_bypass_pw"`) {
-				deleteCommentedRulesInTable(tbl, ch, `"np_pbr_bypass_pw"`)
+				errs = append(errs, deleteCommentedRulesInTable(tbl, ch, `"np_pbr_bypass_pw"`)...)
 			}
 		}
 	}
 
-	if rulesOut, err := exec.Command("ip", "rule", "show").Output(); err == nil {
-		flushed := map[string]bool{}
-		for _, r := range parseNetPilotRules(string(rulesOut)) {
-			_ = exec.Command("ip", "rule", "del", "fwmark", r.Fwmark, "table", r.Table).Run()
-			if !flushed[r.Table] {
-				flushed[r.Table] = true
-				_ = exec.Command("ip", "route", "flush", "table", r.Table).Run()
+	if _, err := exec.LookPath("ip"); err == nil {
+		if rulesOut, err := runCleanupCmd("ip", "rule", "show"); err != nil {
+			errs = append(errs, fmt.Errorf("ip rule show: %w", err))
+		} else {
+			flushed := map[string]bool{}
+			for _, r := range parseNetPilotRules(string(rulesOut)) {
+				if _, dErr := runCleanupCmd("ip", "rule", "del", "fwmark", r.Fwmark, "table", r.Table); dErr != nil {
+					errs = append(errs, fmt.Errorf("ip rule del fwmark %s table %s: %w", r.Fwmark, r.Table, dErr))
+				}
+				if !flushed[r.Table] {
+					flushed[r.Table] = true
+					if _, fErr := runCleanupCmd("ip", "route", "flush", "table", r.Table); fErr != nil {
+						errs = append(errs, fmt.Errorf("ip route flush table %s: %w", r.Table, fErr))
+					}
+				}
 			}
 		}
 	}
@@ -761,8 +786,11 @@ func CleanupAll() {
 	mu.Unlock()
 
 	for dev, val := range saved {
-		_ = exec.Command("sysctl", "-w", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", dev, val)).Run()
+		if _, sErr := runCleanupCmd("sysctl", "-w", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", dev, val)); sErr != nil {
+			errs = append(errs, fmt.Errorf("sysctl restore rp_filter %s: %w", dev, sErr))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 func isDeviceUp(dev string) bool {

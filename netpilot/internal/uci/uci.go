@@ -2,12 +2,16 @@ package uci
 
 import (
 	"bufio"
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"netpilot/internal/db"
 )
@@ -717,23 +721,45 @@ func hasMultipleMatching(tokens []string, want string) bool {
 }
 
 // SyncDHCPCaptiveOption114 configures or removes RFC 8910 DHCP Option 114 (captive-portal API URL)
-// in OpenWrt /etc/config/dhcp (`dhcp.lan.dhcp_option`).
+// in OpenWrt /etc/config/dhcp (`dhcp.lan.dhcp_option`) with bounded command timeouts.
 func SyncDHCPCaptiveOption114(portalAPIURL string, enabled bool) error {
 	if _, err := exec.LookPath("uci"); err != nil {
 		return nil
 	}
-	out, _ := exec.Command("uci", "-q", "get", "dhcp.lan.dhcp_option").Output()
+	runCmd := func(name string, args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, name, args...).Output()
+	}
+	out, gErr := runCmd("uci", "-q", "get", "dhcp.lan.dhcp_option")
+	if gErr != nil && len(bytes.TrimSpace(out)) == 0 {
+		// Exit code 1 from `uci -q get` means option is absent; treat other errors carefully.
+		var ee *exec.ExitError
+		if !errors.As(gErr, &ee) || ee.ExitCode() != 1 {
+			return fmt.Errorf("uci get dhcp.lan.dhcp_option: %w", gErr)
+		}
+	}
 	kept, changed := filterOption114(strings.Fields(strings.TrimSpace(string(out))), portalAPIURL, enabled)
 	if !changed {
 		return nil
 	}
-	_ = exec.Command("uci", "-q", "delete", "dhcp.lan.dhcp_option").Run()
+	var errs []error
+	if _, dErr := runCmd("uci", "-q", "delete", "dhcp.lan.dhcp_option"); dErr != nil {
+		var ee *exec.ExitError
+		if !errors.As(dErr, &ee) || ee.ExitCode() != 1 {
+			errs = append(errs, fmt.Errorf("uci delete dhcp.lan.dhcp_option: %w", dErr))
+		}
+	}
 	for _, opt := range kept {
-		_ = exec.Command("uci", "add_list", "dhcp.lan.dhcp_option="+opt).Run()
+		if _, aErr := runCmd("uci", "add_list", "dhcp.lan.dhcp_option="+opt); aErr != nil {
+			errs = append(errs, fmt.Errorf("uci add_list dhcp.lan.dhcp_option: %w", aErr))
+		}
 	}
-	if err := exec.Command("uci", "commit", "dhcp").Run(); err != nil {
-		return err
+	if _, cErr := runCmd("uci", "commit", "dhcp"); cErr != nil {
+		errs = append(errs, fmt.Errorf("uci commit dhcp: %w", cErr))
 	}
-	_ = exec.Command("/etc/init.d/dnsmasq", "reload").Run()
-	return nil
+	if _, rErr := runCmd("/etc/init.d/dnsmasq", "reload"); rErr != nil {
+		errs = append(errs, fmt.Errorf("dnsmasq reload: %w", rErr))
+	}
+	return errors.Join(errs...)
 }
