@@ -184,7 +184,10 @@ func ApplyClientRouteWithMAC(clientIP, clientMAC, outIface string, killSwitch bo
 	if err := ensurePBRChains(lanIfaces); err != nil {
 		return fmt.Errorf("pbr chain/recovery setup aborted: %w", err)
 	}
-	slot := slotForDevice(dev)
+	slot, err := slotForDevice(dev)
+	if err != nil {
+		return fmt.Errorf("allocate PBR route table for %s: %w", dev, err)
+	}
 	tid := baseTable + slot
 	fwmark := fmt.Sprintf("0x%08x", markPrefix+slot)
 	comment := clientComment(clientIP)
@@ -325,19 +328,76 @@ func ResolveDevice(name string) string {
 	return name
 }
 
-func slotForDevice(dev string) int {
+// slotForDevice allocates or reuses a stable, validated NetPilot PBR slot (table 201..290,
+// explicitly skipping Linux reserved tables 253/default, 254/main, 255/local).
+// Persisted dev_tables mappings in pbr-recovery.json are restored first so interface-to-table
+// ownership remains stable across daemon restarts regardless of client processing order.
+// An allocation error is returned if all 87 valid slots are exhausted or persistence fails;
+// invalid or unpersisted assignments are never cached in devSlots.
+func slotForDevice(dev string) (int, error) {
+	dev = strings.TrimSpace(dev)
+	if dev == "" {
+		return 0, errors.New("empty PBR device name")
+	}
+
+	// Restore any durably persisted dev_tables and reserved route_tables first.
+	path := currentRecoveryFilePath()
+	rec, recExists, recErr := loadRecoveryRecord(path)
+	if recErr != nil {
+		return 0, recErr
+	}
+
 	mu.Lock()
-	defer mu.Unlock()
-	if s, ok := devSlots[dev]; ok {
-		return s
+	if recExists {
+		for d, tid := range rec.DevTables {
+			if _, ok := devSlots[d]; !ok {
+				devSlots[d] = tid - baseTable
+			}
+		}
 	}
-	s := nextSlot
-	nextSlot++
-	if nextSlot > 90 {
-		nextSlot = 1
+	if s, ok := devSlots[dev]; ok && isValidNetPilotTableID(baseTable+s) {
+		mu.Unlock()
+		return s, nil
 	}
-	devSlots[dev] = s
-	return s
+	used := map[int]bool{}
+	for _, s := range devSlots {
+		used[s] = true
+	}
+	if recExists {
+		for _, tid := range rec.RouteTables {
+			used[tid-baseTable] = true
+		}
+	}
+	start := nextSlot
+	if start < 1 || start > 90 {
+		start = 1
+	}
+	chosen := 0
+	for offset := 0; offset < 90; offset++ {
+		cand := ((start - 1 + offset) % 90) + 1
+		if !isValidNetPilotTableID(baseTable + cand) {
+			continue // skip Linux reserved tables 253, 254, 255 (slots 53, 54, 55)
+		}
+		if used[cand] {
+			continue
+		}
+		chosen = cand
+		break
+	}
+	mu.Unlock()
+
+	if chosen == 0 {
+		return 0, fmt.Errorf("all NetPilot PBR route table slots (%d-%d excl. 253-255) are exhausted", baseTable+1, baseTable+90)
+	}
+	// Persist durably BEFORE caching in devSlots so invalid/unpersisted allocations are never cached.
+	if err := persistDevTableMapping(dev, baseTable+chosen); err != nil {
+		return 0, err
+	}
+	mu.Lock()
+	devSlots[dev] = chosen
+	nextSlot = (chosen % 90) + 1
+	mu.Unlock()
+	return chosen, nil
 }
 
 func syncDeviceRouting(dev, origName string, tid int, fwmark string, killSwitch bool) error {
@@ -830,6 +890,7 @@ func CleanupAllContext(ctx context.Context) error {
 	}
 
 	recordedTables := map[int]bool{}
+	recordedDevTables := map[string]int{}
 	mu.Lock()
 	if recExists && recErr == nil {
 		for dev, val := range rec.OrigRPFilter {
@@ -838,6 +899,10 @@ func CleanupAllContext(ctx context.Context) error {
 			}
 		}
 		for _, tid := range rec.RouteTables {
+			recordedTables[tid] = true
+		}
+		for dev, tid := range rec.DevTables {
+			recordedDevTables[dev] = tid
 			recordedTables[tid] = true
 		}
 	}
@@ -927,12 +992,20 @@ func CleanupAllContext(ctx context.Context) error {
 		}
 	}
 	var remainingTables []int
+	remainingSet := map[int]bool{}
 	for tid := range tablesToFlush {
 		if !flushedOK[tid] {
 			remainingTables = append(remainingTables, tid)
+			remainingSet[tid] = true
 		}
 	}
 	sort.Ints(remainingTables)
+	remainingDevTables := map[string]int{}
+	for dev, tid := range recordedDevTables {
+		if remainingSet[tid] {
+			remainingDevTables[dev] = tid
+		}
+	}
 
 	restoredDevs := make([]string, 0, len(saved))
 	if len(saved) > 0 {
@@ -972,16 +1045,17 @@ func CleanupAllContext(ctx context.Context) error {
 
 	// Persist durable recovery record state ONLY if it was not already corrupt (never overwrite corrupt evidence).
 	if recErr == nil {
-		if len(errs) == 0 && len(remainingRP) == 0 && len(remainingTables) == 0 {
+		if len(errs) == 0 && len(remainingRP) == 0 && len(remainingTables) == 0 && len(remainingDevTables) == 0 {
 			if recExists {
 				if rErr := removeRecoveryRecord(recPath); rErr != nil {
 					errs = append(errs, rErr)
 				}
 			}
-		} else if recExists || len(remainingRP) > 0 || len(remainingTables) > 0 || hasActiveRoutes {
+		} else if recExists || len(remainingRP) > 0 || len(remainingTables) > 0 || len(remainingDevTables) > 0 || hasActiveRoutes {
 			updated := recoveryRecord{
 				Version:      recoveryRecordVersion,
 				RulesActive:  hasActiveRoutes && len(errs) > 0,
+				DevTables:    remainingDevTables,
 				RouteTables:  remainingTables,
 				OrigRPFilter: remainingRP,
 			}

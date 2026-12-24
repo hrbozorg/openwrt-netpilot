@@ -370,8 +370,14 @@ exit 0
 }
 
 func TestValidateRecoveryRecordRejectsArbitraryTableID(t *testing.T) {
+	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{253}}); err == nil {
+		t.Fatal("expected default table 253 rejected")
+	}
 	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{254}}); err == nil {
 		t.Fatal("expected main table 254 rejected")
+	}
+	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{255}}); err == nil {
+		t.Fatal("expected local table 255 rejected")
 	}
 	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{0}}); err == nil {
 		t.Fatal("expected table 0 rejected")
@@ -379,6 +385,100 @@ func TestValidateRecoveryRecordRejectsArbitraryTableID(t *testing.T) {
 	if err := validateRecoveryRecord(recoveryRecord{Version: 1, RouteTables: []int{999}}); err == nil {
 		t.Fatal("expected table 999 rejected")
 	}
+	if err := validateRecoveryRecord(recoveryRecord{Version: 1, DevTables: map[string]int{"wg0": 201, "tun0": 201}}); err == nil {
+		t.Fatal("expected duplicate dev_tables mapping rejected")
+	}
+}
+
+func TestSlotForDeviceStableAcrossRestartAndSkipsReservedTables(t *testing.T) {
+	reset := func() {
+		mu.Lock()
+		devSlots = map[string]int{}
+		appliedRoutes = map[string]appliedRoute{}
+		origRPFilter = map[string]string{}
+		pbrChainsSig = ""
+		nextSlot = 1
+		mu.Unlock()
+	}
+
+	t.Run("stable_mapping_with_reversed_order_after_restart", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "pbr-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		reset()
+
+		// Process 1: allocate wg0 then tun0.
+		sWG1, err := slotForDevice("wg0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sTUN1, err := slotForDevice("tun0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sWG1 == sTUN1 {
+			t.Fatalf("expected distinct slots, got %d and %d", sWG1, sTUN1)
+		}
+
+		// Process 2: wipe ALL package-global state, allocate in REVERSE order (tun0 then wg0).
+		reset()
+		sTUN2, err := slotForDevice("tun0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sWG2, err := slotForDevice("wg0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sTUN2 != sTUN1 || sWG2 != sWG1 {
+			t.Fatalf("mapping drifted across restart! got wg0=%d (want %d) tun0=%d (want %d)", sWG2, sWG1, sTUN2, sTUN1)
+		}
+
+		// Adding a third device must NOT reuse wg0 or tun0 slots.
+		sOC, err := slotForDevice("oc0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sOC == sWG1 || sOC == sTUN1 {
+			t.Fatalf("new device reused existing slot %d", sOC)
+		}
+	})
+
+	t.Run("skips_reserved_tables_253_254_255_and_reports_exhaustion", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "pbr-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		reset()
+		defer reset()
+
+		seen := map[int]bool{}
+		const expectedValid = 87 // 90 (201..290) minus 3 reserved (253, 254, 255)
+		for i := 0; i < expectedValid; i++ {
+			dev := "vpn" + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
+			s, err := slotForDevice(dev)
+			if err != nil {
+				t.Fatalf("unexpected allocation error at %d: %v", i, err)
+			}
+			tid := baseTable + s
+			if tid == 253 || tid == 254 || tid == 255 {
+				t.Fatalf("allocated Linux reserved routing table %d!", tid)
+			}
+			if seen[tid] {
+				t.Fatalf("duplicate routing table %d allocated!", tid)
+			}
+			seen[tid] = true
+		}
+		// 88th allocation MUST fail explicitly with exhaustion error and NOT cache an invalid slot.
+		if s, err := slotForDevice("vpn-overflow"); err == nil {
+			t.Fatalf("expected exhaustion error on 88th device, got slot %d", s)
+		}
+		mu.Lock()
+		_, cached := devSlots["vpn-overflow"]
+		mu.Unlock()
+		if cached {
+			t.Fatal("failed allocation must NOT cache an entry in devSlots")
+		}
+	})
 }
 
 func TestCleanupAllPreservesFailedRPFilterForRetry(t *testing.T) {

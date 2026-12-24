@@ -19,7 +19,10 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 	if err != nil {
 		t.Skip("sleep binary not found")
 	}
+
 	t.Run("nft_error_is_returned", func(t *testing.T) {
+		SetRecoveryFilePath(filepath.Join(t.TempDir(), "tc-recovery.json"))
+		defer SetRecoveryFilePath("")
 		binDir := t.TempDir()
 		nftStub := filepath.Join(binDir, "nft")
 		if err := os.WriteFile(nftStub, []byte("#!/bin/sh\necho 'permission denied' >&2\nexit 1\n"), 0755); err != nil {
@@ -33,6 +36,11 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 	})
 
 	t.Run("hanging_tc_command_times_out_bounded", func(t *testing.T) {
+		SetRecoveryFilePath(filepath.Join(t.TempDir(), "tc-recovery.json"))
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedRoot("br-lan"); err != nil {
+			t.Fatal(err)
+		}
 		binDir := t.TempDir()
 		tcStub := filepath.Join(binDir, "tc")
 		if err := os.WriteFile(tcStub, []byte("#!/bin/sh\nexec "+sleepBin+" 15\n"), 0755); err != nil {
@@ -46,11 +54,15 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 	})
 
 	t.Run("shared_deadline_stops_subsequent_commands", func(t *testing.T) {
+		SetRecoveryFilePath(filepath.Join(t.TempDir(), "tc-recovery.json"))
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedRoot("br-lan"); err != nil {
+			t.Fatal(err)
+		}
 		binDir := t.TempDir()
 		logFile := filepath.Join(t.TempDir(), "calls.log")
 		tcStub := filepath.Join(binDir, "tc")
 		nftStub := filepath.Join(binDir, "nft")
-		// tc runs before nft in CleanupAllContext; hang tc past the shared deadline so nft must be skipped.
 		if err := os.WriteFile(tcStub, []byte("#!/bin/sh\necho tc >> "+logFile+"\nexec "+sleepBin+" 5\n"), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -75,6 +87,8 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 	})
 
 	t.Run("missing_tc_and_nft_report_incomplete_cleanup", func(t *testing.T) {
+		SetRecoveryFilePath(filepath.Join(t.TempDir(), "tc-recovery.json"))
+		defer SetRecoveryFilePath("")
 		t.Setenv("PATH", t.TempDir())
 		err := CleanupAll([]string{"br-lan"})
 		if err == nil || !strings.Contains(err.Error(), "tc binary unavailable") || !strings.Contains(err.Error(), "nft binary unavailable") {
@@ -83,6 +97,8 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 	})
 
 	t.Run("all_utilities_present_and_clean_returns_nil", func(t *testing.T) {
+		SetRecoveryFilePath(filepath.Join(t.TempDir(), "tc-recovery.json"))
+		defer SetRecoveryFilePath("")
 		binDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(binDir, "tc"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 			t.Fatal(err)
@@ -105,20 +121,16 @@ func TestCleanupAllReportsCommandErrorsAndBoundsTimeouts(t *testing.T) {
 		}
 	})
 
-	t.Run("durable_iface_cleaned_even_when_removed_from_config", func(t *testing.T) {
+	t.Run("legacy_iface_entry_treated_as_ambiguous_never_deleted", func(t *testing.T) {
 		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
 		SetRecoveryFilePath(recPath)
 		defer SetRecoveryFilePath("")
-		if err := recordOwnedInterface("wlan9"); err != nil {
+		if err := os.WriteFile(recPath, []byte(`{"version":1,"ifaces":["wlan9"],"updated_at":"2026-12-24T00:00:00Z"}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		// Simulate restart: clear in-memory caches.
-		InvalidateCache()
-
 		binDir := t.TempDir()
 		logFile := filepath.Join(t.TempDir(), "tc.log")
-		tcStub := filepath.Join(binDir, "tc")
-		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+		if err := os.WriteFile(filepath.Join(binDir, "tc"), []byte(`#!/bin/sh
 echo "$*" >> `+logFile+`
 if [ "$1" = "class" ] && [ "$2" = "show" ] && [ "$4" = "wlan9" ]; then
   echo "class htb 1:999 root rate 1000Mbit ceil 1000Mbit"
@@ -131,16 +143,16 @@ exit 0
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", binDir)
-		// Run cleanup with only br-lan in current config (wlan9 removed!).
-		if err := CleanupAll([]string{"br-lan"}); err != nil {
-			t.Fatalf("expected cleanup to succeed removing durable wlan9 qdisc, got %v", err)
+		err := CleanupAll([]string{"br-lan"})
+		if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguous ownership error preserving qdisc, got %v", err)
 		}
 		logged, _ := os.ReadFile(logFile)
-		if !strings.Contains(string(logged), "qdisc del dev wlan9 root") {
-			t.Fatalf("expected durable wlan9 root qdisc deleted, log=%q", string(logged))
+		if strings.Contains(string(logged), "qdisc del") {
+			t.Fatalf("legacy ambiguous entry must NEVER delete qdisc, log=%q", string(logged))
 		}
-		if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
-			t.Fatalf("expected tc-recovery.json removed after clean verification, err=%v", statErr)
+		if _, statErr := os.Stat(recPath); statErr != nil {
+			t.Fatalf("expected tc-recovery.json retained on ambiguous ownership, err=%v", statErr)
 		}
 	})
 
@@ -148,7 +160,7 @@ exit 0
 		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
 		SetRecoveryFilePath(recPath)
 		defer SetRecoveryFilePath("")
-		if err := recordOwnedInterface("wlan9"); err != nil {
+		if err := recordOwnedRoot("wlan9"); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", t.TempDir())
@@ -175,6 +187,229 @@ exit 0
 		}
 		if b, rErr := os.ReadFile(recPath); rErr != nil || string(b) != "{bad-tc-rec" {
 			t.Fatalf("corrupt tc recovery record modified/deleted: err=%v data=%q", rErr, string(b))
+		}
+	})
+}
+
+func TestTCForeignQdiscPreservationAndPerDirectionOwnership(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh stub commands required")
+	}
+
+	t.Run("foreign_root_htb_qdisc_refused_and_preserved", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc htb 1: root refcnt 2 r2q 10 default 0x10 direct_packets_stat 0"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCDownloadLimit(tcStub, "eth0", "198.18.1.10", 1024); err == nil || !strings.Contains(err.Error(), "foreign root qdisc") {
+			t.Fatalf("expected foreign root qdisc refusal, got %v", err)
+		}
+		if err := CleanupAll([]string{"eth0"}); err != nil {
+			t.Fatalf("expected cleanup to preserve foreign root qdisc without error, got %v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "qdisc add") || strings.Contains(string(logged), "class replace") || strings.Contains(string(logged), "qdisc del") {
+			t.Fatalf("foreign root HTB qdisc MUST NOT be modified or deleted, log=%q", string(logged))
+		}
+	})
+
+	t.Run("foreign_ingress_qdisc_refused_and_preserved", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc ingress ffff: parent ffff:fff1 ----------------"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCUploadLimit(tcStub, "eth0", "198.18.1.10", 512); err == nil || !strings.Contains(err.Error(), "foreign ingress qdisc") {
+			t.Fatalf("expected foreign ingress qdisc refusal, got %v", err)
+		}
+		if err := CleanupAll([]string{"eth0"}); err != nil {
+			t.Fatalf("expected cleanup to preserve foreign ingress qdisc, got %v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "qdisc add") || strings.Contains(string(logged), "filter replace") || strings.Contains(string(logged), "qdisc del") {
+			t.Fatalf("foreign ingress qdisc MUST NOT be modified or deleted, log=%q", string(logged))
+		}
+	})
+
+	t.Run("failed_qdisc_add_does_not_record_ownership_or_modify_iface", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "add" ]; then
+  echo "RTNETLINK answers: File exists" >&2
+  exit 2
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCDownloadLimit(tcStub, "eth0", "198.18.1.10", 1024); err == nil {
+			t.Fatal("expected error when tc qdisc add fails")
+		}
+		if _, err := os.Stat(recPath); !os.IsNotExist(err) {
+			t.Fatalf("must NOT record ownership when tc qdisc add failed, err=%v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "class replace") || strings.Contains(string(logged), "filter replace") {
+			t.Fatalf("must NOT mutate classes/filters after tc qdisc add failed, log=%q", string(logged))
+		}
+	})
+
+	t.Run("download_only_cleans_only_root_never_touches_ingress", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc noqueue 0: root refcnt 2"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCDownloadLimit(tcStub, "wlan9", "198.18.1.10", 1024); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(logFile, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		InvalidateCache()
+		if err := CleanupAll([]string{"br-lan"}); err != nil {
+			t.Fatalf("expected clean download-only root cleanup, got %v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if !strings.Contains(string(logged), "qdisc del dev wlan9 root") {
+			t.Fatalf("expected NetPilot-owned wlan9 root qdisc deleted, log=%q", string(logged))
+		}
+		if strings.Contains(string(logged), "ingress") || strings.Contains(string(logged), "ffff:") {
+			t.Fatalf("download-only cleanup must NEVER touch ingress, log=%q", string(logged))
+		}
+		if _, err := os.Stat(recPath); !os.IsNotExist(err) {
+			t.Fatalf("expected tc-recovery.json removed after clean root removal, err=%v", err)
+		}
+	})
+
+	t.Run("upload_only_cleans_only_ingress_never_touches_root", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc noqueue 0: root refcnt 2"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCUploadLimit(tcStub, "wlan9", "198.18.1.10", 512); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(logFile, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		InvalidateCache()
+		if err := CleanupAll([]string{"br-lan"}); err != nil {
+			t.Fatalf("expected clean upload-only ingress cleanup, got %v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if !strings.Contains(string(logged), "qdisc del dev wlan9 ingress") {
+			t.Fatalf("expected NetPilot-owned wlan9 ingress qdisc deleted, log=%q", string(logged))
+		}
+		if strings.Contains(string(logged), " root") || strings.Contains(string(logged), "parent 1:") {
+			t.Fatalf("upload-only cleanup must NEVER touch root, log=%q", string(logged))
+		}
+	})
+
+	t.Run("owned_qdisc_with_remaining_foreign_class_preserves_qdisc", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedRoot("wlan9"); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordRootArtifacts("wlan9", []string{"1:999"}, []int{10}); err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "tc.log")
+		if err := os.WriteFile(filepath.Join(binDir, "tc"), []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "class" ] && [ "$2" = "show" ] && [ "$4" = "wlan9" ]; then
+  echo "class htb 1:50 root rate 10Mbit ceil 20Mbit"
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		err := CleanupAll([]string{"wlan9"})
+		if err == nil || !strings.Contains(err.Error(), "preserving root qdisc") {
+			t.Fatalf("expected root qdisc preserved error when foreign class remains, got %v", err)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "qdisc del dev wlan9 root") {
+			t.Fatalf("must NOT delete root qdisc while foreign class 1:50 remains, log=%q", string(logged))
+		}
+		if _, statErr := os.Stat(recPath); statErr != nil {
+			t.Fatalf("expected tc-recovery.json preserved after incomplete verification, err=%v", statErr)
 		}
 	})
 }

@@ -4,11 +4,11 @@ import "testing"
 
 func TestClassifyAndNormalizeProto(t *testing.T) {
 	uciMap := map[string]uciNetInfo{
-		"wgvpn":   {Proto: "wireguard", Device: "wgvpn"},
-		"wan":     {Proto: "dhcp", Device: "eth1"},
-		"oc0":     {Proto: "openconnect", Device: "vpn-oc0"},
-		"ovpn0":   {Proto: "openvpn", Device: "tun0"},
-		"pppoe0":  {Proto: "pppoe", Device: "pppoe-wan"},
+		"wgvpn":  {Proto: "wireguard", Device: "wgvpn"},
+		"wan":    {Proto: "dhcp", Device: "eth1"},
+		"oc0":    {Proto: "openconnect", Device: "vpn-oc0"},
+		"ovpn0":  {Proto: "openvpn", Device: "tun0"},
+		"pppoe0": {Proto: "pppoe", Device: "pppoe-wan"},
 	}
 
 	cases := []struct {
@@ -33,9 +33,24 @@ func TestClassifyAndNormalizeProto(t *testing.T) {
 }
 
 func TestSlotDeterministic(t *testing.T) {
-	s1 := slotForDevice("wg0")
-	s2 := slotForDevice("tun0")
-	s1Again := slotForDevice("wg0")
+	SetRecoveryFilePath(t.TempDir() + "/pbr-recovery.json")
+	defer SetRecoveryFilePath("")
+	mu.Lock()
+	devSlots = map[string]int{}
+	nextSlot = 1
+	mu.Unlock()
+	s1, err := slotForDevice("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := slotForDevice("tun0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1Again, err := slotForDevice("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if s1 != s1Again {
 		t.Fatalf("slotForDevice(wg0) changed: %d vs %d", s1, s1Again)
 	}

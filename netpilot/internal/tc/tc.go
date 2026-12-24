@@ -136,17 +136,107 @@ func ApplyLimit(iface, ip string, downKbps, upKbps int) error {
 	return nil
 }
 
-func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
-	if err := recordOwnedInterface(iface); err != nil {
-		return fmt.Errorf("persist tc interface ownership (%s): %w", iface, err)
+// inspectRootQdisc checks `tc qdisc show dev <iface>` for a non-default root qdisc.
+// Returns (present, isNPHandle1HTB):
+//   - empty output or kernel-default leaf qdiscs (`noqueue`, `pfifo_fast`, handle `0:`) -> (false, false)
+//   - `qdisc htb 1: root` -> (true, true) (reusable ONLY if durably recorded RootOwned)
+//   - any other explicit root qdisc -> (true, false) (foreign; NEVER touch or adopt)
+func inspectRootQdisc(qdiscShowOut string) (bool, bool) {
+	for _, raw := range strings.Split(qdiscShowOut, "\n") {
+		line := strings.TrimSpace(raw)
+		if !strings.HasPrefix(line, "qdisc ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		kind, handle := fields[1], fields[2]
+		isRoot := false
+		for _, f := range fields[3:] {
+			if f == "root" {
+				isRoot = true
+				break
+			}
+		}
+		if !isRoot {
+			continue
+		}
+		if handle == "0:" && (kind == "noqueue" || kind == "pfifo_fast" || kind == "fq_codel" || kind == "mq" || kind == "fq") {
+			continue
+		}
+		if kind == "htb" && handle == "1:" {
+			return true, true
+		}
+		return true, false
 	}
-	_ = exec.Command(tcBin, "qdisc", "add", "dev", iface, "root", "handle", "1:", "htb", "default", "999").Run()
-	_ = exec.Command(tcBin, "class", "replace", "dev", iface, "parent", "1:", "classid", "1:999",
-		"htb", "rate", "1000mbit", "ceil", "1000mbit").Run()
-	ensureTCLocalBypass(iface)
+	return false, false
+}
+
+// inspectIngressQdisc reports whether `tc qdisc show dev <iface>` shows an ingress qdisc.
+func inspectIngressQdisc(qdiscShowOut string) bool {
+	for _, raw := range strings.Split(qdiscShowOut, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "qdisc ingress ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isTCAbsentErr(out []byte, err error) bool {
+	if err == nil {
+		return true
+	}
+	low := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(low, "no such file") ||
+		strings.Contains(low, "cannot find") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "no such device") ||
+		strings.Contains(low, "answer is invalid")
+}
+
+func hasAnyNonEmptyLine(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return fmt.Errorf("load tc ownership (%s): %w", iface, err)
+	}
+	qOut, qErr := exec.Command(tcBin, "qdisc", "show", "dev", iface).CombinedOutput()
+	if qErr != nil {
+		return fmt.Errorf("tc qdisc show dev %s: %w (%s)", iface, qErr, strings.TrimSpace(string(qOut)))
+	}
+	present, isHTB1 := inspectRootQdisc(string(qOut))
+	if present && (!isHTB1 || !ent.RootOwned) {
+		return fmt.Errorf("refusing to modify foreign root qdisc on %s", iface)
+	}
+	if !present {
+		if out, err := exec.Command(tcBin, "qdisc", "add", "dev", iface, "root", "handle", "1:", "htb", "default", "999").CombinedOutput(); err != nil {
+			return fmt.Errorf("tc qdisc add root htb dev %s: %w (%s)", iface, err, strings.TrimSpace(string(out)))
+		}
+		if err := recordOwnedRoot(iface); err != nil {
+			return fmt.Errorf("persist tc root ownership (%s): %w", iface, err)
+		}
+	}
+	if out, err := exec.Command(tcBin, "class", "replace", "dev", iface, "parent", "1:", "classid", "1:999",
+		"htb", "rate", "1000mbit", "ceil", "1000mbit").CombinedOutput(); err != nil {
+		return fmt.Errorf("tc class replace default 1:999: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	bypassPrios := ensureTCLocalBypass(iface)
 	classID := ipToClassID(ip)
 	classHex := fmt.Sprintf("1:%x", classID)
 	prio := 100 + classID
+	if err := recordRootArtifacts(iface, []string{"1:999", classHex}, append(bypassPrios, prio)); err != nil {
+		return fmt.Errorf("persist tc root artifacts (%s): %w", iface, err)
+	}
 	if out, err := exec.Command(tcBin, "class", "replace", "dev", iface, "parent", "1:", "classid", classHex,
 		"htb", "rate", fmt.Sprintf("%dkbit", downKbps), "ceil", fmt.Sprintf("%dkbit", downKbps)).CombinedOutput(); err != nil {
 		return fmt.Errorf("tc class replace: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -160,13 +250,31 @@ func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
 }
 
 func applyTCUploadLimit(tcBin, iface, ip string, upKbps int) error {
-	if err := recordOwnedInterface(iface); err != nil {
-		return fmt.Errorf("persist tc interface ownership (%s): %w", iface, err)
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return fmt.Errorf("load tc ownership (%s): %w", iface, err)
 	}
-	_ = exec.Command(tcBin, "qdisc", "add", "dev", iface, "handle", "ffff:", "ingress").Run()
-	ensureTCIngressLocalBypass(iface)
+	qOut, qErr := exec.Command(tcBin, "qdisc", "show", "dev", iface).CombinedOutput()
+	if qErr != nil {
+		return fmt.Errorf("tc qdisc show dev %s: %w (%s)", iface, qErr, strings.TrimSpace(string(qOut)))
+	}
+	if inspectIngressQdisc(string(qOut)) && !ent.IngressOwned {
+		return fmt.Errorf("refusing to modify foreign ingress qdisc on %s", iface)
+	}
+	if !inspectIngressQdisc(string(qOut)) {
+		if out, err := exec.Command(tcBin, "qdisc", "add", "dev", iface, "handle", "ffff:", "ingress").CombinedOutput(); err != nil {
+			return fmt.Errorf("tc qdisc add ingress dev %s: %w (%s)", iface, err, strings.TrimSpace(string(out)))
+		}
+		if err := recordOwnedIngress(iface); err != nil {
+			return fmt.Errorf("persist tc ingress ownership (%s): %w", iface, err)
+		}
+	}
+	bypassPrios := ensureTCIngressLocalBypass(iface)
 	classID := ipToClassID(ip)
 	prio := 100 + classID
+	if err := recordIngressArtifacts(iface, append(bypassPrios, prio)); err != nil {
+		return fmt.Errorf("persist tc ingress artifacts (%s): %w", iface, err)
+	}
 	burstKB := upKbps / 8
 	if burstKB < 32 {
 		burstKB = 32
@@ -197,40 +305,48 @@ var localServicePorts = []string{"445", "139", "138", "137", "2049", "111"}
 
 // ensureTCLocalBypass keeps Samba/NFS downloads and (by default) LAN-to-LAN downloads
 // from being throttled by HTB egress classes.
-func ensureTCLocalBypass(iface string) {
+func ensureTCLocalBypass(iface string) []int {
 	tcBin, err := exec.LookPath("tc")
 	if err != nil {
-		return
+		return nil
 	}
+	var prios []int
 	out, _ := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "1:").Output()
 	outStr := string(out)
 	if !strings.Contains(outStr, "pref 10 ") {
 		for i, port := range localServicePorts {
-			prio := fmt.Sprintf("%d", 10+i)
-			_ = exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", prio,
-				"u32", "match", "ip", "sport", port, "0xffff", "flowid", "1:999").Run()
+			p := 10 + i
+			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", fmt.Sprintf("%d", p),
+				"u32", "match", "ip", "sport", port, "0xffff", "flowid", "1:999").Run(); err == nil {
+				prios = append(prios, p)
+			}
 		}
 	}
-	syncTCLANSubnetBypassOnIface(tcBin, iface, "1:", true, outStr)
+	prios = append(prios, syncTCLANSubnetBypassOnIface(tcBin, iface, "1:", true, outStr)...)
+	return prios
 }
 
 // ensureTCIngressLocalBypass keeps Samba/NFS uploads and (by default) LAN-to-LAN uploads
 // from being throttled by ingress policing.
-func ensureTCIngressLocalBypass(iface string) {
+func ensureTCIngressLocalBypass(iface string) []int {
 	tcBin, err := exec.LookPath("tc")
 	if err != nil {
-		return
+		return nil
 	}
+	var prios []int
 	out, _ := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "ffff:").Output()
 	outStr := string(out)
 	if !strings.Contains(outStr, "pref 10 ") {
 		for i, port := range localServicePorts {
-			prio := fmt.Sprintf("%d", 10+i)
-			_ = exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", prio,
-				"u32", "match", "ip", "dport", port, "0xffff", "action", "ok").Run()
+			p := 10 + i
+			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", fmt.Sprintf("%d", p),
+				"u32", "match", "ip", "dport", port, "0xffff", "action", "ok").Run(); err == nil {
+				prios = append(prios, p)
+			}
 		}
 	}
-	syncTCLANSubnetBypassOnIface(tcBin, iface, "ffff:", false, outStr)
+	prios = append(prios, syncTCLANSubnetBypassOnIface(tcBin, iface, "ffff:", false, outStr)...)
+	return prios
 }
 
 // ExtractTCBypassPrefs extracts unique u32 filter priority values in [minPref, maxPref] from `tc filter show`.
@@ -251,7 +367,7 @@ func ExtractTCBypassPrefs(filterOut string, minPref, maxPref int) []string {
 	return out
 }
 
-func syncTCLANSubnetBypassOnIface(tcBin, iface, parent string, isEgress bool, existingFilterOut string) {
+func syncTCLANSubnetBypassOnIface(tcBin, iface, parent string, isEgress bool, existingFilterOut string) []int {
 	portalSigMu.Lock()
 	limitLAN := limitLANTraffic
 	cidrs := append([]string(nil), localSubnetsV4...)
@@ -261,24 +377,31 @@ func syncTCLANSubnetBypassOnIface(tcBin, iface, parent string, isEgress bool, ex
 		_ = exec.Command(tcBin, "filter", "del", "dev", iface, "parent", parent, "protocol", "ip", "prio", pref).Run()
 	}
 	if limitLAN {
-		return
+		return nil
 	}
+	var prios []int
 	maxN := tcLANBypassMaxPrio - tcLANBypassMinPrio + 1
 	for i, cidr := range cidrs {
 		if i >= maxN {
 			break
 		}
-		prio := strconv.Itoa(tcLANBypassMinPrio + i)
+		p := tcLANBypassMinPrio + i
+		prio := strconv.Itoa(p)
 		if isEgress {
 			// Download toward client: bypass HTB cap when source is another LAN IP/subnet.
-			_ = exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", prio,
-				"u32", "match", "ip", "src", cidr, "flowid", "1:999").Run()
+			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", prio,
+				"u32", "match", "ip", "src", cidr, "flowid", "1:999").Run(); err == nil {
+				prios = append(prios, p)
+			}
 		} else {
 			// Upload from client: bypass ingress police when destination is another LAN IP/subnet.
-			_ = exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", prio,
-				"u32", "match", "ip", "dst", cidr, "action", "ok").Run()
+			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", prio,
+				"u32", "match", "ip", "dst", cidr, "action", "ok").Run(); err == nil {
+				prios = append(prios, p)
+			}
 		}
 	}
+	return prios
 }
 
 func syncAllTCLANSubnetBypass(ifaces []string) {
@@ -291,14 +414,22 @@ func syncAllTCLANSubnetBypass(ifaces []string) {
 		if ifc == "" {
 			continue
 		}
-		if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "1:").Output(); err == nil && len(out) > 0 {
-			if strings.Contains(string(out), "pref 10 ") {
-				syncTCLANSubnetBypassOnIface(tcBin, ifc, "1:", true, string(out))
+		ent, lErr := loadOwnedEntry(ifc)
+		if lErr != nil {
+			continue
+		}
+		if ent.RootOwned {
+			if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "1:").Output(); err == nil && len(out) > 0 {
+				if prios := syncTCLANSubnetBypassOnIface(tcBin, ifc, "1:", true, string(out)); len(prios) > 0 {
+					_ = recordRootArtifacts(ifc, nil, prios)
+				}
 			}
 		}
-		if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "ffff:").Output(); err == nil && len(out) > 0 {
-			if strings.Contains(string(out), "pref 10 ") {
-				syncTCLANSubnetBypassOnIface(tcBin, ifc, "ffff:", false, string(out))
+		if ent.IngressOwned {
+			if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "ffff:").Output(); err == nil && len(out) > 0 {
+				if prios := syncTCLANSubnetBypassOnIface(tcBin, ifc, "ffff:", false, string(out)); len(prios) > 0 {
+					_ = recordIngressArtifacts(ifc, prios)
+				}
 			}
 		}
 	}
@@ -990,7 +1121,8 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 	}
 
 	ifaceSet := map[string]bool{}
-	recordedSet := map[string]bool{}
+	legacySet := map[string]bool{}
+	entries := map[string]ifaceOwnership{}
 	for _, ifc := range ifaces {
 		if t := strings.TrimSpace(ifc); t != "" {
 			ifaceSet[t] = true
@@ -1000,7 +1132,13 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 		for _, ifc := range rec.Ifaces {
 			if t := strings.TrimSpace(ifc); t != "" {
 				ifaceSet[t] = true
-				recordedSet[t] = true
+				legacySet[t] = true
+			}
+		}
+		for ifc, ent := range rec.Entries {
+			if t := strings.TrimSpace(ifc); t != "" && !ent.empty() {
+				ifaceSet[t] = true
+				entries[t] = ent
 			}
 		}
 	}
@@ -1010,8 +1148,17 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 	}
 	sort.Strings(allIfaces)
 
-	requireTC := (opts.RequireTC && len(ifaces) > 0) || len(recordedSet) > 0 || recErr != nil
-	cleanIfaces := map[string]bool{}
+	hasDurableTC := len(entries) > 0 || len(legacySet) > 0 || recErr != nil
+	requireTC := (opts.RequireTC && len(ifaces) > 0) || hasDurableTC
+	remainingEntries := map[string]ifaceOwnership{}
+	for ifc, ent := range entries {
+		remainingEntries[ifc] = ent
+	}
+	remainingLegacy := map[string]bool{}
+	for ifc := range legacySet {
+		remainingLegacy[ifc] = true
+	}
+
 	if _, err := exec.LookPath("tc"); err != nil {
 		if requireTC {
 			errs = append(errs, fmt.Errorf("tc binary unavailable while NetPilot qdiscs/filters may remain: %w", err))
@@ -1022,54 +1169,153 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 				errs = append(errs, fmt.Errorf("tc cleanup canceled before %s: %w", ifc, err))
 				break
 			}
-			ifcOK := true
-			if out, err := runCleanupCmdCtx(ctx, "tc", "class", "show", "dev", ifc); err != nil {
-				ifcOK = false
-				errs = append(errs, fmt.Errorf("tc class show dev %s: %w (%s)", ifc, err, strings.TrimSpace(string(out))))
-			} else if ShouldDeleteRootHTB(string(out)) {
-				if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "qdisc", "del", "dev", ifc, "root"); dErr != nil {
-					ifcOK = false
-					errs = append(errs, fmt.Errorf("tc qdisc del dev %s root: %w (%s)", ifc, dErr, strings.TrimSpace(string(dOut))))
+			ent := entries[ifc]
+			isLegacy := legacySet[ifc]
+
+			// Legacy interface entry without explicit root/ingress ownership: never blindly delete qdiscs.
+			if isLegacy && ent.empty() {
+				ambig := false
+				if out, err := runCleanupCmdCtx(ctx, "tc", "class", "show", "dev", ifc); err != nil {
+					ambig = true
+					errs = append(errs, fmt.Errorf("tc class show dev %s: %w (%s)", ifc, err, strings.TrimSpace(string(out))))
+				} else if ShouldDeleteRootHTB(string(out)) {
+					ambig = true
+					errs = append(errs, fmt.Errorf("ambiguous root HTB ownership on %s; preserving qdisc for safety", ifc))
+				}
+				if out, err := runCleanupCmdCtx(ctx, "tc", "filter", "show", "dev", ifc, "parent", "ffff:"); err != nil {
+					ambig = true
+					errs = append(errs, fmt.Errorf("tc filter show dev %s ingress: %w (%s)", ifc, err, strings.TrimSpace(string(out))))
+				} else if ShouldDeleteIngress(string(out)) {
+					ambig = true
+					errs = append(errs, fmt.Errorf("ambiguous ingress qdisc ownership on %s; preserving qdisc for safety", ifc))
+				}
+				if !ambig {
+					delete(remainingLegacy, ifc)
+				}
+				continue
+			}
+
+			// If interface is only in current config (no durable NetPilot ownership), do NOT delete qdiscs!
+			if ent.empty() {
+				continue
+			}
+
+			nextEnt := ent
+			// --- ROOT cleanup (only when NetPilot durably owns root qdisc/artifacts) ---
+			if ent.RootOwned || len(ent.RootClasses) > 0 || len(ent.RootFilters) > 0 {
+				var remFilters []int
+				for _, prio := range ent.RootFilters {
+					if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "filter", "del", "dev", ifc, "protocol", "ip", "parent", "1:", "prio", strconv.Itoa(prio)); dErr != nil && !isTCAbsentErr(dOut, dErr) {
+						remFilters = append(remFilters, prio)
+						errs = append(errs, fmt.Errorf("tc filter del dev %s root prio %d: %w (%s)", ifc, prio, dErr, strings.TrimSpace(string(dOut))))
+					}
+				}
+				nextEnt.RootFilters = remFilters
+
+				var remClasses []string
+				var defaultClass []string
+				for _, cls := range ent.RootClasses {
+					if cls == "1:999" {
+						defaultClass = append(defaultClass, cls)
+						continue
+					}
+					if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "class", "del", "dev", ifc, "classid", cls); dErr != nil && !isTCAbsentErr(dOut, dErr) {
+						remClasses = append(remClasses, cls)
+						errs = append(errs, fmt.Errorf("tc class del dev %s classid %s: %w (%s)", ifc, cls, dErr, strings.TrimSpace(string(dOut))))
+					}
+				}
+				for _, cls := range defaultClass {
+					if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "class", "del", "dev", ifc, "classid", cls); dErr != nil && !isTCAbsentErr(dOut, dErr) {
+						remClasses = append(remClasses, cls)
+						errs = append(errs, fmt.Errorf("tc class del dev %s classid %s: %w (%s)", ifc, cls, dErr, strings.TrimSpace(string(dOut))))
+					}
+				}
+				nextEnt.RootClasses = remClasses
+
+				if ent.RootOwned && len(remFilters) == 0 && len(remClasses) == 0 {
+					cOut, cErr := runCleanupCmdCtx(ctx, "tc", "class", "show", "dev", ifc)
+					fOut, fErr := runCleanupCmdCtx(ctx, "tc", "filter", "show", "dev", ifc, "parent", "1:")
+					switch {
+					case cErr != nil:
+						errs = append(errs, fmt.Errorf("tc class show dev %s: %w (%s)", ifc, cErr, strings.TrimSpace(string(cOut))))
+					case fErr != nil:
+						errs = append(errs, fmt.Errorf("tc filter show dev %s parent 1:: %w (%s)", ifc, fErr, strings.TrimSpace(string(fOut))))
+					case hasAnyNonEmptyLine(string(cOut)) || hasAnyNonEmptyLine(string(fOut)):
+						// Foreign classes/filters share this qdisc: preserve qdisc!
+						errs = append(errs, fmt.Errorf("preserving root qdisc on %s: unrelated classes or filters remain", ifc))
+					default:
+						if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "qdisc", "del", "dev", ifc, "root"); dErr != nil && !isTCAbsentErr(dOut, dErr) {
+							errs = append(errs, fmt.Errorf("tc qdisc del dev %s root: %w (%s)", ifc, dErr, strings.TrimSpace(string(dOut))))
+						} else {
+							nextEnt.RootOwned = false
+						}
+					}
 				}
 			}
-			if err := ctx.Err(); err != nil {
-				ifcOK = false
-				errs = append(errs, fmt.Errorf("tc ingress cleanup canceled before %s: %w", ifc, err))
-				break
-			}
-			if out, err := runCleanupCmdCtx(ctx, "tc", "filter", "show", "dev", ifc, "parent", "ffff:"); err != nil {
-				ifcOK = false
-				errs = append(errs, fmt.Errorf("tc filter show dev %s ingress: %w (%s)", ifc, err, strings.TrimSpace(string(out))))
-			} else if ShouldDeleteIngress(string(out)) {
-				if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "qdisc", "del", "dev", ifc, "ingress"); dErr != nil {
-					ifcOK = false
-					errs = append(errs, fmt.Errorf("tc qdisc del dev %s ingress: %w (%s)", ifc, dErr, strings.TrimSpace(string(dOut))))
+
+			// --- INGRESS cleanup (only when NetPilot durably owns ingress qdisc/artifacts) ---
+			if ent.IngressOwned || len(ent.IngressFilters) > 0 {
+				if err := ctx.Err(); err != nil {
+					errs = append(errs, fmt.Errorf("tc ingress cleanup canceled before %s: %w", ifc, err))
+					remainingEntries[ifc] = nextEnt
+					break
+				}
+				var remIFilters []int
+				for _, prio := range ent.IngressFilters {
+					if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "filter", "del", "dev", ifc, "parent", "ffff:", "protocol", "ip", "prio", strconv.Itoa(prio)); dErr != nil && !isTCAbsentErr(dOut, dErr) {
+						remIFilters = append(remIFilters, prio)
+						errs = append(errs, fmt.Errorf("tc filter del dev %s ingress prio %d: %w (%s)", ifc, prio, dErr, strings.TrimSpace(string(dOut))))
+					}
+				}
+				nextEnt.IngressFilters = remIFilters
+
+				if ent.IngressOwned && len(remIFilters) == 0 {
+					fOut, fErr := runCleanupCmdCtx(ctx, "tc", "filter", "show", "dev", ifc, "parent", "ffff:")
+					switch {
+					case fErr != nil:
+						errs = append(errs, fmt.Errorf("tc filter show dev %s ingress: %w (%s)", ifc, fErr, strings.TrimSpace(string(fOut))))
+					case hasAnyNonEmptyLine(string(fOut)):
+						// Foreign ingress filters remain: preserve ingress qdisc!
+						errs = append(errs, fmt.Errorf("preserving ingress qdisc on %s: unrelated filters remain", ifc))
+					default:
+						if dOut, dErr := runCleanupCmdCtx(ctx, "tc", "qdisc", "del", "dev", ifc, "ingress"); dErr != nil && !isTCAbsentErr(dOut, dErr) {
+							errs = append(errs, fmt.Errorf("tc qdisc del dev %s ingress: %w (%s)", ifc, dErr, strings.TrimSpace(string(dOut))))
+						} else {
+							nextEnt.IngressOwned = false
+						}
+					}
 				}
 			}
-			if ifcOK {
-				cleanIfaces[ifc] = true
+
+			if nextEnt.empty() {
+				delete(remainingEntries, ifc)
+			} else {
+				remainingEntries[ifc] = nextEnt
 			}
 		}
 	}
 
 	// Update durable TC interface inventory (never overwrite corrupt evidence).
 	if recErr == nil {
-		var remaining []string
-		for ifc := range recordedSet {
-			if !cleanIfaces[ifc] {
-				remaining = append(remaining, ifc)
-			}
+		var remLegList []string
+		for ifc := range remainingLegacy {
+			remLegList = append(remLegList, ifc)
 		}
-		sort.Strings(remaining)
+		sort.Strings(remLegList)
 		recoveryMu.Lock()
-		if len(remaining) == 0 {
+		if len(remainingEntries) == 0 && len(remLegList) == 0 {
 			if recExists {
 				if rErr := removeRecoveryRecord(recPath); rErr != nil {
 					errs = append(errs, rErr)
 				}
 			}
 		} else {
-			if sErr := saveRecoveryRecord(recPath, recoveryRecord{Version: recoveryRecordVersion, Ifaces: remaining}); sErr != nil {
+			updated := recoveryRecord{
+				Version: recoveryRecordVersion,
+				Ifaces:  remLegList,
+				Entries: remainingEntries,
+			}
+			if sErr := saveRecoveryRecord(recPath, updated); sErr != nil {
 				errs = append(errs, fmt.Errorf("persist remaining tc recovery record: %w", sErr))
 			}
 		}

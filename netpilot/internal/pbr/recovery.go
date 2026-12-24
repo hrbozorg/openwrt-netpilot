@@ -46,6 +46,7 @@ func currentRecoveryFilePath() string {
 type recoveryRecord struct {
 	Version      int               `json:"version"`
 	RulesActive  bool              `json:"rules_active"`
+	DevTables    map[string]int    `json:"dev_tables,omitempty"`
 	RouteTables  []int             `json:"route_tables,omitempty"`
 	OrigRPFilter map[string]string `json:"orig_rp_filter,omitempty"`
 	UpdatedAt    string            `json:"updated_at"`
@@ -85,8 +86,21 @@ func validateRecoveryRecord(rec recoveryRecord) error {
 	}
 	for _, tid := range rec.RouteTables {
 		if !isValidNetPilotTableID(tid) {
-			return fmt.Errorf("invalid pbr recovery record: route table id %d outside NetPilot range (%d-%d)", tid, baseTable+1, baseTable+90)
+			return fmt.Errorf("invalid pbr recovery record: route table id %d outside NetPilot range (%d-%d, excl. 253-255)", tid, baseTable+1, baseTable+90)
 		}
+	}
+	seenDevTable := map[int]string{}
+	for dev, tid := range rec.DevTables {
+		if strings.TrimSpace(dev) == "" {
+			return errors.New("invalid pbr recovery record: empty dev_tables interface name")
+		}
+		if !isValidNetPilotTableID(tid) {
+			return fmt.Errorf("invalid pbr recovery record: dev_tables[%s]=%d outside NetPilot range (%d-%d, excl. 253-255)", dev, tid, baseTable+1, baseTable+90)
+		}
+		if prev, dup := seenDevTable[tid]; dup {
+			return fmt.Errorf("invalid pbr recovery record: duplicate table id %d assigned to %s and %s", tid, prev, dev)
+		}
+		seenDevTable[tid] = dev
 	}
 	return nil
 }
@@ -115,6 +129,9 @@ func loadRecoveryRecord(path string) (recoveryRecord, bool, error) {
 	if rec.OrigRPFilter == nil {
 		rec.OrigRPFilter = map[string]string{}
 	}
+	if rec.DevTables == nil {
+		rec.DevTables = map[string]int{}
+	}
 	return rec, true, nil
 }
 
@@ -124,6 +141,9 @@ func saveRecoveryRecord(path string, rec recoveryRecord) error {
 	rec.Version = recoveryRecordVersion
 	if rec.OrigRPFilter == nil {
 		rec.OrigRPFilter = map[string]string{}
+	}
+	if rec.DevTables == nil {
+		rec.DevTables = map[string]int{}
 	}
 	if vErr := validateRecoveryRecord(rec); vErr != nil {
 		return vErr
@@ -231,6 +251,60 @@ func persistRPFilterOriginal(dev, val string) error {
 	}
 	mu.Unlock()
 	return nil
+}
+
+// persistDevTableMapping atomically records dev -> tid (and keeps route_tables synchronized).
+func persistDevTableMapping(dev string, tid int) error {
+	dev = strings.TrimSpace(dev)
+	if dev == "" {
+		return errors.New("empty PBR device name")
+	}
+	if !isValidNetPilotTableID(tid) {
+		return fmt.Errorf("refusing to persist invalid PBR route table id %d for %s", tid, dev)
+	}
+	path := currentRecoveryFilePath()
+	rec, exists, err := loadRecoveryRecord(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		rec = recoveryRecord{
+			Version:      recoveryRecordVersion,
+			DevTables:    map[string]int{},
+			OrigRPFilter: map[string]string{},
+		}
+	}
+	if prev, ok := rec.DevTables[dev]; ok && prev != tid {
+		return fmt.Errorf("PBR device %s already durably mapped to table %d (refusing to reassign to %d)", dev, prev, tid)
+	}
+	for other, otherTID := range rec.DevTables {
+		if other != dev && otherTID == tid {
+			return fmt.Errorf("PBR route table %d already owned by %s (refusing to reuse for %s)", tid, other, dev)
+		}
+	}
+	rec.DevTables[dev] = tid
+	seen := map[int]bool{tid: true}
+	for _, existing := range rec.RouteTables {
+		seen[existing] = true
+	}
+	for _, mappedTID := range rec.DevTables {
+		seen[mappedTID] = true
+	}
+	tables := make([]int, 0, len(seen))
+	for id := range seen {
+		tables = append(tables, id)
+	}
+	sort.Ints(tables)
+	rec.RouteTables = tables
+	rec.RulesActive = true
+	mu.Lock()
+	for k, v := range origRPFilter {
+		if _, ok := rec.OrigRPFilter[k]; !ok {
+			rec.OrigRPFilter[k] = v
+		}
+	}
+	mu.Unlock()
+	return saveRecoveryRecord(path, rec)
 }
 
 // persistRouteTableID durably records a NetPilot-owned route-table ID BEFORE NetPilot
