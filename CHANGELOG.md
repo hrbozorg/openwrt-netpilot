@@ -4,6 +4,8 @@ All notable changes to **NetPilot** are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-25
+
 ### Fixed
 - **SourceForge APK feed filenames (`scripts/build_feed.py`):** Renamed arch-suffixed `.apk` artifacts (`<name>-<ver>-r<rel>-<arch>.apk`) to `<name>-<ver>-r<rel>.apk` when populating per-arch `releases/packages-25.12/<arch>/netpilot/` and `snapshots/packages/<arch>/netpilot/` feed directories. Previously, `apk add netpilot` on OpenWrt 25.12 failed with HTTP 404 (`wget: exited with error 8` / `unexpected end of file`) because `apk-tools 3` resolves repository packages without the `-<arch>` suffix. GitHub Release assets retain `-<arch>` for flat-directory downloads and `scripts/install.sh`.
 

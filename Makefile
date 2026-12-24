@@ -1,7 +1,7 @@
 # NetPilot Project Makefile
 # Cross-platform build, test, and OpenWrt packaging targets (Windows/Linux/macOS)
 
-VERSION    ?= 2.0.1
+VERSION    ?= 2.0.2
 RELEASE    ?= 1
 ARCH       ?= all
 OUT        ?= dist
