@@ -165,7 +165,7 @@ def build_ipk(
     release: str,
     opkg_arch: str,
     now: int,
-    depends: str = "libc, luci-base",
+    depends: str = "libc, luci-base, tc-tiny, kmod-sched-core",
     section: str = "luci",
     description: str = "Ultra-lightweight zero-dep pure-Go LuCI quota, captive portal, voucher, walled garden, FreeRADIUS/CoA, and VPN PBR manager for OpenWrt 22/23/24/25.",
     include_conffiles: bool = True,
@@ -230,7 +230,7 @@ def try_build_apk_mkpkg(
     apk_arch: str,
     now: int,
     sign_key: str = "",
-    apk_depends: str = "luci-base",
+    apk_depends: str = "luci-base tc-tiny kmod-sched-core",
     description: str = "Ultra-lightweight zero-dep pure-Go LuCI quota, captive portal, FreeRADIUS/CoA & VPN PBR manager for OpenWrt",
     include_scripts: bool = True,
 ) -> bool:
@@ -390,8 +390,8 @@ def main() -> int:
             "name": "netpilot",
             "go_pkg": "./cmd/netpilot",
             "files_dir": files_dir,
-            "depends": "libc, luci-base",
-            "apk_depends": "luci-base",
+            "depends": "libc, luci-base, tc-tiny, kmod-sched-core",
+            "apk_depends": "luci-base tc-tiny kmod-sched-core",
             "section": "luci",
             "description": "Ultra-lightweight zero-dep pure-Go LuCI quota, captive portal, voucher, walled garden, FreeRADIUS/CoA, and VPN PBR manager for OpenWrt 22/23/24/25.",
             "conffiles": True,
@@ -404,7 +404,7 @@ def main() -> int:
             "depends": "libc",
             "apk_depends": "",
             "section": "net",
-            "description": "Optional zero-dep pure-Go FreeRADIUS SQL bootstrap, OpenWrt 25.12 dictionary fix, CSV import/export, and transactional radcheck/radreply sync CLI for NetPilot.",
+            "description": "Optional zero-dep pure-Go companion CLI for plan-first FreeRADIUS provisioning via wizard, read-only doctor and reconcile diagnostics, stdout SQL/CSV/authorize export, and read-only SQL user import (pull) via system sqlite3/mariadb/psql.",
             "conffiles": False,
         })
 

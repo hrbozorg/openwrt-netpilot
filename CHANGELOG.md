@@ -4,6 +4,13 @@ All notable changes to **NetPilot** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **SourceForge APK feed filenames (`scripts/build_feed.py`):** Renamed arch-suffixed `.apk` artifacts (`<name>-<ver>-r<rel>-<arch>.apk`) to `<name>-<ver>-r<rel>.apk` when populating per-arch `releases/packages-25.12/<arch>/netpilot/` and `snapshots/packages/<arch>/netpilot/` feed directories. Previously, `apk add netpilot` on OpenWrt 25.12 failed with HTTP 404 (`wget: exited with error 8` / `unexpected end of file`) because `apk-tools 3` resolves repository packages without the `-<arch>` suffix. GitHub Release assets retain `-<arch>` for flat-directory downloads and `scripts/install.sh`.
+
+### Changed
+- **Release package metadata (`scripts/build_packages.py`):** Aligned `netpilot` runtime dependencies (`luci-base`, `tc-tiny`, `kmod-sched-core`) and `netpilot-radius-bridge` description (Client-First ownership) with `netpilot/Makefile`.
+- **Feed install snippet (`README.md`, `docs/architecture-and-setup.md`):** Simplified the `curl` → `wget` key-download fallback (no subshell parens), moved the optional `netpilot-radius-bridge` install line out of the copy-paste block for cleaner pasting in Windows CMD/SSH sessions, and updated the SourceForge feed layout comment.
+
 ## [2.0.1] - 2026-12-24
 
 ### Changed

@@ -141,9 +141,9 @@ releases/
   packages-22.03/<arch>/netpilot/
   packages-23.05/<arch>/netpilot/
   packages-24.10/<arch>/netpilot/
-  packages-25.12/<arch>/netpilot/                 # .apk, signed packages.adb
+  packages-25.12/<arch>/netpilot/                 # <name>-<ver>.apk, signed packages.adb
 snapshots/
-  packages/<arch>/netpilot/                       # .apk, signed packages.adb
+  packages/<arch>/netpilot/                       # <name>-<ver>.apk, signed packages.adb
 ```
 Supported `<arch>` values (33 OpenWrt `DISTRIB_ARCH` targets from 13 static zero-dep Go builds): `x86_64`, `i386_pentium4`, `i386_pentium-mmx`, `aarch64_generic`, `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a76`, `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a7_vfpv4`, `arm_cortex-a7`, `arm_cortex-a8_vfpv3`, `arm_cortex-a9`, `arm_cortex-a9_neon`, `arm_cortex-a9_vfpv3-d16`, `arm_cortex-a15_neon-vfpv4`, `arm_cortex-a5_vfpv4`, `arm_arm926ej-s`, `arm_arm1176jzf-s_vfp`, `arm_fa526`, `arm_xscale`, `mips_24kc`, `mips_mips32`, `mipsel_24kc`, `mipsel_24kc_24kf`, `mipsel_74kc`, `mipsel_mips32`, `mips64_octeonplus`, `mips64_mips64r2`, `mips64el_mips64r2`, `powerpc64_e5500`, `riscv64_generic`, `riscv64_riscv64`, `loongarch64_generic`. *(32-bit PowerPC and big-endian `armeb_xscale` are not in standard Go `linux/*` targets.)*
 
@@ -157,24 +157,22 @@ Supported `<arch>` values (33 OpenWrt `DISTRIB_ARCH` targets from 13 static zero
     *)         FEED_URL="https://master.dl.sourceforge.net/project/netpilot/releases/packages-${DISTRIB_RELEASE%.*}/$DISTRIB_ARCH/netpilot/packages.adb" ;;
   esac
   mkdir -p /etc/apk/keys /etc/apk/repositories.d
-  (command -v curl >/dev/null 2>&1 && curl -fsSL "$KEY_URL" -o /etc/apk/keys/netpilot.pem) || wget -O /etc/apk/keys/netpilot.pem "$KEY_URL"
+  curl -fsSL "$KEY_URL" -o /etc/apk/keys/netpilot.pem 2>/dev/null || wget -O /etc/apk/keys/netpilot.pem "$KEY_URL"
   grep -qxF "$FEED_URL" /etc/apk/repositories.d/customfeeds.list 2>/dev/null || echo "$FEED_URL" >> /etc/apk/repositories.d/customfeeds.list
   apk update && apk add netpilot
-  # Optional SQL companion (~1.5 MB):
-  apk add netpilot-radius-bridge
   ```
+  Optional RADIUS companion (~1.3 MB): `apk add netpilot-radius-bridge`.
 - **OpenWrt 22–24 (`opkg` — legacy/EOL):**
   ```sh
   . /etc/openwrt_release
   KEY_URL="https://master.dl.sourceforge.net/project/netpilot/netpilot.pub"
   FEED_URL="src/gz netpilot https://master.dl.sourceforge.net/project/netpilot/releases/packages-${DISTRIB_RELEASE%.*}/$DISTRIB_ARCH/netpilot"
-  (command -v curl >/dev/null 2>&1 && curl -fsSL "$KEY_URL" -o /tmp/netpilot.pub) || wget -O /tmp/netpilot.pub "$KEY_URL"
+  curl -fsSL "$KEY_URL" -o /tmp/netpilot.pub 2>/dev/null || wget -O /tmp/netpilot.pub "$KEY_URL"
   opkg-key add /tmp/netpilot.pub && rm -f /tmp/netpilot.pub
   grep -qxF "$FEED_URL" /etc/opkg/customfeeds.conf 2>/dev/null || echo "$FEED_URL" >> /etc/opkg/customfeeds.conf
   opkg update && opkg install netpilot
-  # Optional SQL companion (~1.5 MB):
-  opkg install netpilot-radius-bridge
   ```
+  Optional RADIUS companion (~1.3 MB): `opkg install netpilot-radius-bridge`.
 - **Auto-Install Script (GitHub Releases):**
   ```sh
   wget -qO- https://raw.githubusercontent.com/hrbozorg/openwrt-netpilot/main/scripts/install.sh | sh

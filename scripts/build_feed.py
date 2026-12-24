@@ -15,7 +15,7 @@ Output layout under --out (default: dist/sf-feed):
       packages-22.03/<arch>/netpilot/ ...
       packages-23.05/<arch>/netpilot/ ...
       packages-24.10/<arch>/netpilot/ ...
-      packages-25.12/<arch>/netpilot/               (netpilot-<ver>-r<rel>-<arch>.apk, packages.adb)
+      packages-25.12/<arch>/netpilot/               (netpilot-<ver>-r<rel>.apk, packages.adb)
     snapshots/
       packages/<arch>/netpilot/                     (OpenWrt SNAPSHOT feed, apk-tools v3)
 """
@@ -190,6 +190,14 @@ def normalize_apk_version(version: str) -> str:
     return re.sub(r"-([a-zA-Z]+)\.?(\d+)", r"_\1\2", ver)
 
 
+def apk_feed_filename(path: pathlib.Path, arch: str) -> str:
+    """Return the per-arch APK filename expected by apk-tools v3 (<name>-<ver>.apk)."""
+    suffix = f"-{arch}.apk"
+    if path.name.endswith(suffix):
+        return path.name[:-len(suffix)] + ".apk"
+    return path.name
+
+
 def select_single_package(candidates: list[pathlib.Path], kind: str, target_version: str, pkg_name: str = "netpilot") -> pathlib.Path | None:
     if target_version:
         ver = target_version.lstrip("v")
@@ -309,17 +317,23 @@ def main() -> int:
                 pkg_dir = releases_dir / f"packages-{ver}" / arch / "netpilot"
                 pkg_dir.mkdir(parents=True, exist_ok=True)
                 clean_pkg_dir(pkg_dir, "apk")
+                feed_names = []
                 for apk_file in selected:
-                    shutil.copy2(apk_file, pkg_dir / apk_file.name)
-                print(f"[FEED apk] releases/packages-{ver}/{arch}/netpilot ({', '.join(p.name for p in selected)})")
+                    dest_name = apk_feed_filename(apk_file, arch)
+                    shutil.copy2(apk_file, pkg_dir / dest_name)
+                    feed_names.append(dest_name)
+                print(f"[FEED apk] releases/packages-{ver}/{arch}/netpilot ({', '.join(feed_names)})")
                 build_apk_index(pkg_dir, args.apk_key, apk_bin, apk_pub_arg)
             if not args.no_snapshot:
                 snap_dir = out_dir / "snapshots" / "packages" / arch / "netpilot"
                 snap_dir.mkdir(parents=True, exist_ok=True)
                 clean_pkg_dir(snap_dir, "apk")
+                feed_names = []
                 for apk_file in selected:
-                    shutil.copy2(apk_file, snap_dir / apk_file.name)
-                print(f"[FEED snapshot] snapshots/packages/{arch}/netpilot ({', '.join(p.name for p in selected)})")
+                    dest_name = apk_feed_filename(apk_file, arch)
+                    shutil.copy2(apk_file, snap_dir / dest_name)
+                    feed_names.append(dest_name)
+                print(f"[FEED snapshot] snapshots/packages/{arch}/netpilot ({', '.join(feed_names)})")
                 build_apk_index(snap_dir, args.apk_key, apk_bin, apk_pub_arg)
 
     print(f"[OK] Feed tree ready at {out_dir}")

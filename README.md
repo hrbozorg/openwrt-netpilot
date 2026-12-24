@@ -70,12 +70,12 @@ case "$DISTRIB_RELEASE" in
   *)         FEED_URL="https://master.dl.sourceforge.net/project/netpilot/releases/packages-${DISTRIB_RELEASE%.*}/$DISTRIB_ARCH/netpilot/packages.adb" ;;
 esac
 mkdir -p /etc/apk/keys /etc/apk/repositories.d
-(command -v curl >/dev/null 2>&1 && curl -fsSL "$KEY_URL" -o /etc/apk/keys/netpilot.pem) || wget -O /etc/apk/keys/netpilot.pem "$KEY_URL"
+curl -fsSL "$KEY_URL" -o /etc/apk/keys/netpilot.pem 2>/dev/null || wget -O /etc/apk/keys/netpilot.pem "$KEY_URL"
 grep -qxF "$FEED_URL" /etc/apk/repositories.d/customfeeds.list 2>/dev/null || echo "$FEED_URL" >> /etc/apk/repositories.d/customfeeds.list
 apk update && apk add netpilot
-# Optional SQL schema / migration / sync companion (~1.5 MB):
-apk add netpilot-radius-bridge
 ```
+
+Optional RADIUS companion (~1.3 MB): `apk add netpilot-radius-bridge`.
 
 **OpenWrt 22–24 (`opkg` — legacy/EOL):**
 
@@ -83,13 +83,13 @@ apk add netpilot-radius-bridge
 . /etc/openwrt_release
 KEY_URL="https://master.dl.sourceforge.net/project/netpilot/netpilot.pub"
 FEED_URL="src/gz netpilot https://master.dl.sourceforge.net/project/netpilot/releases/packages-${DISTRIB_RELEASE%.*}/$DISTRIB_ARCH/netpilot"
-(command -v curl >/dev/null 2>&1 && curl -fsSL "$KEY_URL" -o /tmp/netpilot.pub) || wget -O /tmp/netpilot.pub "$KEY_URL"
+curl -fsSL "$KEY_URL" -o /tmp/netpilot.pub 2>/dev/null || wget -O /tmp/netpilot.pub "$KEY_URL"
 opkg-key add /tmp/netpilot.pub && rm -f /tmp/netpilot.pub
 grep -qxF "$FEED_URL" /etc/opkg/customfeeds.conf 2>/dev/null || echo "$FEED_URL" >> /etc/opkg/customfeeds.conf
 opkg update && opkg install netpilot
-# Optional SQL schema / migration / sync companion (~1.5 MB):
-opkg install netpilot-radius-bridge
 ```
+
+Optional RADIUS companion (~1.3 MB): `opkg install netpilot-radius-bridge`.
 
 > Under [OpenWrt's security policy](https://openwrt.org/docs/guide-developer/security), only the latest stable release (`25.12`) and `SNAPSHOT` receive upstream security fixes. Older `opkg` releases (`21.02`–`24.10`) are End-of-Life and provided on a legacy best-effort basis.
 >
