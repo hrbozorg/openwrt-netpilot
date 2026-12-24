@@ -344,7 +344,7 @@ func TestExternalRADIUSLoginAndEnforcement(t *testing.T) {
 	ob, _ := radius.NewAccountingOutbox(store.Dir(), 16)
 	ob.SetSendFunc(func(_ radius.ClientConfig, _ radius.AccountingEvent) error { return nil })
 	srv.Outbox = ob
-	t.Cleanup(srv.WaitAccounting)
+	t.Cleanup(srv.ShutdownAccounting)
 	srv.RadiusClientFn = func(cfg radius.ClientConfig, username, password, ip, mac string) (radius.AuthReply, error) {
 		if username == "mysql_user" && password == "secret123" {
 			return radius.AuthReply{

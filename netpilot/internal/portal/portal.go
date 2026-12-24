@@ -69,7 +69,12 @@ type Server struct {
 	loginLimiter         loginLimiter
 	challenges           challengeStore
 	events               eventLog
-	outboxWG             sync.WaitGroup
+	outboxLifeMu         sync.Mutex
+	outboxIdle           *sync.Cond
+	outboxActive         int
+	outboxDraining       bool
+	outboxInitErr        string
+	deferredAcct         []radius.AccountingEvent
 }
 
 func NewServer(store *db.Store, ifaces []string, secret, certDir string) *Server {

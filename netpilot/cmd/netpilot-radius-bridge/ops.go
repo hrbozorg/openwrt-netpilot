@@ -100,11 +100,15 @@ func buildSQLArgs(dialect, cliBin, dbName, host string, port int, user string) (
 		if strings.TrimSpace(dbName) == "" {
 			return nil, "", fmt.Errorf("-db path is required for sqlite (e.g. -db /etc/freeradius3/radius.db)")
 		}
-		return []string{dbName}, "", nil
+		// -bail stops immediately on the first SQL error so a failed transaction never reaches COMMIT.
+		// -batch ensures non-interactive execution.
+		return []string{"-bail", "-batch", dbName}, "", nil
 	case "mysql":
 		if strings.TrimSpace(dbName) == "" {
 			return nil, "", fmt.Errorf("-db database name is required for mysql")
 		}
+		// --batch ensures non-interactive output; never pass -f/--force so execution stops at the first error.
+		args = append(args, "--batch")
 		if host != "" {
 			args = append(args, "-h", host)
 		}
@@ -120,7 +124,8 @@ func buildSQLArgs(dialect, cliBin, dbName, host string, port int, user string) (
 		if strings.TrimSpace(dbName) == "" {
 			return nil, "", fmt.Errorf("-db database name is required for postgresql")
 		}
-		args = append(args, "-v", "ON_ERROR_STOP=1")
+		// -X ignores user psqlrc, -w avoids password prompts, ON_ERROR_STOP=1 aborts on first error.
+		args = append(args, "-X", "-w", "-v", "ON_ERROR_STOP=1")
 		if host != "" {
 			args = append(args, "-h", host)
 		}

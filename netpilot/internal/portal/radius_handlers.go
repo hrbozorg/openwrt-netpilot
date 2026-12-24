@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"netpilot/internal/db"
@@ -46,6 +47,9 @@ func (s *Server) ensureOutbox() *radius.AccountingOutbox {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Outbox != nil {
+		s.outboxLifeMu.Lock()
+		s.outboxInitErr = ""
+		s.outboxLifeMu.Unlock()
 		return s.Outbox
 	}
 	dir := ""
@@ -54,11 +58,131 @@ func (s *Server) ensureOutbox() *radius.AccountingOutbox {
 	}
 	ob, err := radius.NewAccountingOutbox(dir, radius.DefaultOutboxMaxEvents)
 	if err != nil {
-		log.Printf("netpilot radius outbox: init error (%s): %v", dir, err)
+		msg := fmt.Sprintf("init error (%s): %v", dir, err)
+		log.Printf("netpilot radius outbox: %s", msg)
+		s.outboxLifeMu.Lock()
+		s.outboxInitErr = msg
+		s.outboxLifeMu.Unlock()
 		return nil
 	}
 	s.Outbox = ob
+	s.outboxLifeMu.Lock()
+	s.outboxInitErr = ""
+	s.outboxLifeMu.Unlock()
 	return ob
+}
+
+const maxDeferredAcctEvents = 256
+
+// deferAccountingEvent buffers an unpersisted Start, Interim-Update, or NAS On/Off event
+// in memory solely for retry once the persistent Outbox recovers.
+// IMPORTANT: Deferred events are NOT crash-safe and do NOT carry at-least-once guarantees
+// until successfully persisted into the Accounting Outbox. Accounting-Stop uses durable
+// PendingAccountingStop in sessions.json instead.
+func (s *Server) deferAccountingEvent(ev radius.AccountingEvent, cause error) {
+	s.outboxLifeMu.Lock()
+	defer s.outboxLifeMu.Unlock()
+	if cause != nil {
+		s.outboxInitErr = cause.Error()
+	}
+	// Deduplicate by exact event ID.
+	if ev.ID != "" {
+		for _, cur := range s.deferredAcct {
+			if cur.ID == ev.ID {
+				return
+			}
+		}
+	}
+	// Coalesce pending Interim-Update for the same session to keep latest counters.
+	if ev.StatusType == "Interim-Update" && ev.SessionID != "" {
+		for i := len(s.deferredAcct) - 1; i >= 0; i-- {
+			if s.deferredAcct[i].SessionID == ev.SessionID && s.deferredAcct[i].StatusType == "Interim-Update" {
+				s.deferredAcct[i] = ev
+				return
+			}
+		}
+	}
+	if len(s.deferredAcct) >= maxDeferredAcctEvents {
+		// Evict oldest Interim-Update if available before rejecting newest event.
+		evicted := false
+		for i := 0; i < len(s.deferredAcct); i++ {
+			if s.deferredAcct[i].StatusType == "Interim-Update" {
+				s.deferredAcct = append(s.deferredAcct[:i], s.deferredAcct[i+1:]...)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			log.Printf("netpilot radius acct: ERROR deferred in-memory queue full (%d/%d); cannot buffer %s sid=%s",
+				len(s.deferredAcct), maxDeferredAcctEvents, ev.StatusType, ev.SessionID)
+			return
+		}
+	}
+	s.deferredAcct = append(s.deferredAcct, ev)
+}
+
+func (s *Server) deferredAcctCount() int {
+	s.outboxLifeMu.Lock()
+	defer s.outboxLifeMu.Unlock()
+	return len(s.deferredAcct)
+}
+
+func (s *Server) lastOutboxError() string {
+	s.outboxLifeMu.Lock()
+	defer s.outboxLifeMu.Unlock()
+	return s.outboxInitErr
+}
+
+// flushDeferredAccounting transfers any in-memory deferred events into the persistent Outbox
+// in FIFO order once the Outbox is available again. An event is removed ONLY after Enqueue succeeds.
+func (s *Server) flushDeferredAccounting(ob *radius.AccountingOutbox) int {
+	if ob == nil {
+		return 0
+	}
+	s.outboxLifeMu.Lock()
+	if len(s.deferredAcct) == 0 {
+		s.outboxLifeMu.Unlock()
+		return 0
+	}
+	pending := append([]radius.AccountingEvent(nil), s.deferredAcct...)
+	s.outboxLifeMu.Unlock()
+
+	enqueued := 0
+	for i, ev := range pending {
+		if _, err := ob.Enqueue(ev); err != nil {
+			s.outboxLifeMu.Lock()
+			s.outboxInitErr = err.Error()
+			// Remove only the prefix that actually succeeded.
+			if enqueued > 0 {
+				s.deferredAcct = append([]radius.AccountingEvent(nil), pending[i:]...)
+			}
+			s.outboxLifeMu.Unlock()
+			log.Printf("netpilot radius outbox: deferred event flush paused at %s sid=%s: %v", ev.StatusType, ev.SessionID, err)
+			return enqueued
+		}
+		enqueued++
+	}
+	s.outboxLifeMu.Lock()
+	// Remove enqueued IDs while preserving any newly deferred events added concurrently.
+	doneIDs := make(map[string]bool, len(pending))
+	for _, ev := range pending {
+		if ev.ID != "" {
+			doneIDs[ev.ID] = true
+		}
+	}
+	kept := s.deferredAcct[:0]
+	for _, cur := range s.deferredAcct {
+		if cur.ID != "" && doneIDs[cur.ID] {
+			continue
+		}
+		kept = append(kept, cur)
+	}
+	s.deferredAcct = kept
+	if len(s.deferredAcct) == 0 {
+		s.outboxInitErr = ""
+	}
+	s.outboxLifeMu.Unlock()
+	return enqueued
 }
 
 func (s *Server) parseCoAClientAllowlist() []string {
@@ -154,20 +278,29 @@ func (s *Server) authenticateRADIUSState(username, password, ip, mac string, sta
 }
 
 func (s *Server) sendRadiusAccounting(statusType, username, sessionID, ip, mac string, bytesIn, bytesOut int64, sessionTimeSec int) {
-	s.sendRadiusAccountingWithCause(statusType, username, sessionID, ip, mac, bytesIn, bytesOut, sessionTimeSec, 0)
+	_ = s.sendRadiusAccountingWithCauseErr(statusType, username, sessionID, ip, mac, bytesIn, bytesOut, sessionTimeSec, 0)
 }
 
-// sendRadiusAccountingWithCause durably enqueues the event into the persistent Accounting Outbox
-// BEFORE attempting network delivery. Failed packets remain persisted and are retried with
-// bounded exponential backoff across ticks and restarts.
 func (s *Server) sendRadiusAccountingWithCause(statusType, username, sessionID, ip, mac string, bytesIn, bytesOut int64, sessionTimeSec int, cause uint32) {
+	_ = s.sendRadiusAccountingWithCauseErr(statusType, username, sessionID, ip, mac, bytesIn, bytesOut, sessionTimeSec, cause)
+}
+
+// sendRadiusAccountingWithCauseErr durably enqueues the event into the persistent Accounting Outbox
+// BEFORE attempting network delivery. It NEVER performs an untracked direct UDP send when the
+// Outbox is unavailable or enqueue fails; instead it records an observable error, defers non-Stop
+// events in memory for retry when the Outbox recovers (explicitly NOT durable until enqueued),
+// and returns the error.
+func (s *Server) sendRadiusAccountingWithCauseErr(statusType, username, sessionID, ip, mac string, bytesIn, bytesOut int64, sessionTimeSec int, cause uint32) error {
 	cfg := s.radiusClientConfig()
 	ob := s.ensureOutbox()
 	nasIP, ipErr := cfg.EffectiveNASIP(true)
 	if ipErr != nil {
 		log.Printf("netpilot radius acct: %v", ipErr)
 	}
+	now := time.Now().UTC()
+	evID := fmt.Sprintf("%s-%s-%d", strings.ToLower(statusType), sessionID, now.UnixNano())
 	ev := radius.AccountingEvent{
+		ID:             evID,
 		StatusType:     statusType,
 		Username:       username,
 		SessionID:      sessionID,
@@ -179,67 +312,137 @@ func (s *Server) sendRadiusAccountingWithCause(statusType, username, sessionID, 
 		BytesOut:       bytesOut,
 		SessionTimeSec: sessionTimeSec,
 		TermCause:      cause,
-		EventTime:      time.Now().UTC().Unix(),
+		EventTime:      now.Unix(),
 	}
 	if ob == nil {
-		log.Printf("netpilot radius acct: outbox unavailable, attempting direct send for %s session=%s", statusType, sessionID)
-		if err := radius.SendAccountingEvent(cfg, ev); err != nil {
-			log.Printf("netpilot radius acct: direct send failed for %s session=%s: %v", statusType, sessionID, err)
+		err := fmt.Errorf("accounting outbox unavailable for %s sid=%s (%s)", statusType, sessionID, s.lastOutboxError())
+		if statusType != "Stop" {
+			s.deferAccountingEvent(ev, err)
 		}
-		return
+		s.recordEvent("error", "radius", err.Error()+" (deferred in memory; NOT sent directly and NOT crash-safe until Outbox recovers)")
+		log.Printf("netpilot radius acct: ERROR %v", err)
+		return err
 	}
+	_ = s.flushDeferredAccounting(ob)
 	if _, err := ob.Enqueue(ev); err != nil {
+		if statusType != "Stop" {
+			s.deferAccountingEvent(ev, err)
+		}
 		s.recordEvent("error", "radius", fmt.Sprintf("Accounting outbox enqueue failed (%s sid=%s): %v", statusType, sessionID, err))
-		return
+		log.Printf("netpilot radius acct: ERROR enqueue failed (%s sid=%s): %v", statusType, sessionID, err)
+		return err
 	}
 	s.flushOutboxAsync(ob)
+	return nil
 }
 
+// flushOutboxAsync schedules a background outbox delivery pass safely without racing
+// WaitAccounting or ShutdownAccounting (guarded by outboxLifeMu + outboxIdle Cond).
 func (s *Server) flushOutboxAsync(ob *radius.AccountingOutbox) {
 	if ob == nil {
 		return
 	}
-	s.outboxWG.Add(1)
+	s.outboxLifeMu.Lock()
+	if s.outboxDraining {
+		s.outboxLifeMu.Unlock()
+		return
+	}
+	if s.outboxIdle == nil {
+		s.outboxIdle = sync.NewCond(&s.outboxLifeMu)
+	}
+	s.outboxActive++
+	s.outboxLifeMu.Unlock()
 	go func() {
-		defer s.outboxWG.Done()
+		defer func() {
+			s.outboxLifeMu.Lock()
+			s.outboxActive--
+			if s.outboxActive == 0 && s.outboxIdle != nil {
+				s.outboxIdle.Broadcast()
+			}
+			s.outboxLifeMu.Unlock()
+		}()
 		if _, _, err := ob.ProcessDue(s.radiusClientConfig(), 16); err != nil {
 			log.Printf("netpilot radius outbox: flush error: %v", err)
 		}
 	}()
 }
 
-// WaitAccounting waits for any background accounting outbox flush goroutines to finish.
+// WaitAccounting waits until all currently running background accounting outbox flush
+// goroutines complete. Safe to call concurrently with flushOutboxAsync.
 func (s *Server) WaitAccounting() {
-	s.outboxWG.Wait()
+	s.outboxLifeMu.Lock()
+	defer s.outboxLifeMu.Unlock()
+	if s.outboxIdle == nil {
+		s.outboxIdle = sync.NewCond(&s.outboxLifeMu)
+	}
+	for s.outboxActive > 0 {
+		s.outboxIdle.Wait()
+	}
 }
 
-// EmitAccountingOnOff sends RFC 2866 Accounting-On (startup) or Accounting-Off (shutdown)
-// when explicitly enabled via UCI radius_acct_on_off.
+// ShutdownAccounting prevents new async accounting flushes from starting and waits
+// for all in-flight flush goroutines to exit cleanly.
+func (s *Server) ShutdownAccounting() {
+	s.outboxLifeMu.Lock()
+	defer s.outboxLifeMu.Unlock()
+	s.outboxDraining = true
+	if s.outboxIdle == nil {
+		s.outboxIdle = sync.NewCond(&s.outboxLifeMu)
+	}
+	for s.outboxActive > 0 {
+		s.outboxIdle.Wait()
+	}
+}
+
+// EmitAccountingOnOff durably enqueues and attempts to deliver RFC 2866 Accounting-On (startup)
+// or Accounting-Off (shutdown) when explicitly enabled via UCI radius_acct_on_off.
+// When the Outbox is unavailable, it NEVER sends an untracked direct UDP packet; instead it
+// buffers the event in memory for retry once the Outbox recovers and logs loudly.
 func (s *Server) EmitAccountingOnOff(statusType string, cause uint32) {
+	_ = s.EmitAccountingOnOffErr(statusType, cause)
+}
+
+// EmitAccountingOnOffErr is the error-returning form of EmitAccountingOnOff.
+func (s *Server) EmitAccountingOnOffErr(statusType string, cause uint32) error {
 	s.mu.RLock()
 	enabled := s.RadiusAcctOnOff
 	mode := uci.NormalizeRadiusMode(s.RadiusMode)
 	s.mu.RUnlock()
 	if !enabled || mode == "off" {
-		return
+		return nil
 	}
 	cfg := s.radiusClientConfig()
 	ob := s.ensureOutbox()
 	nasIP, _ := cfg.EffectiveNASIP(true)
+	now := time.Now().UTC()
 	ev := radius.AccountingEvent{
+		ID:         fmt.Sprintf("nas-%s-%d", strings.ToLower(statusType), now.UnixNano()),
 		StatusType: statusType,
 		NASID:      cfg.NASID,
 		NASIP:      nasIP,
 		TermCause:  cause,
-		EventTime:  time.Now().UTC().Unix(),
+		EventTime:  now.Unix(),
 	}
 	if ob == nil {
-		_ = radius.SendAccountingEvent(cfg, ev)
-		return
+		err := fmt.Errorf("accounting outbox unavailable for %s (%s)", statusType, s.lastOutboxError())
+		s.deferAccountingEvent(ev, err)
+		s.recordEvent("error", "radius", err.Error()+" (deferred in memory; NOT sent directly and NOT crash-safe until Outbox recovers)")
+		log.Printf("netpilot radius acct: ERROR %v", err)
+		return err
 	}
-	if err := ob.EnqueueAndSend(cfg, ev); err != nil {
-		log.Printf("netpilot radius acct: %s queued/failed: %v", statusType, err)
+	_ = s.flushDeferredAccounting(ob)
+	if _, err := ob.Enqueue(ev); err != nil {
+		s.deferAccountingEvent(ev, err)
+		s.recordEvent("error", "radius", fmt.Sprintf("%s enqueue failed: %v (deferred in memory; NOT crash-safe until Outbox recovers)", statusType, err))
+		log.Printf("netpilot radius acct: ERROR %s enqueue failed: %v", statusType, err)
+		return err
 	}
+	if _, _, err := ob.ProcessDue(cfg, 32); err != nil {
+		s.recordEvent("error", "radius", fmt.Sprintf("%s persisted but delivery pass error: %v", statusType, err))
+		log.Printf("netpilot radius acct: %s persisted but flush error: %v", statusType, err)
+		return err
+	}
+	return nil
 }
 
 // stopEventID returns a deterministic event identifier for a session's Accounting-Stop
@@ -304,6 +507,9 @@ func (s *Server) reconcilePendingStops() {
 	if s.Store == nil {
 		return
 	}
+	if ob := s.ensureOutbox(); ob != nil {
+		_ = s.flushDeferredAccounting(ob)
+	}
 	pending, err := s.Store.ListPendingStopSessions()
 	if err != nil {
 		log.Printf("netpilot radius acct: list pending stops failed: %v", err)
@@ -362,6 +568,7 @@ func (s *Server) processAccountingOutbox() {
 	if ob == nil {
 		return
 	}
+	_ = s.flushDeferredAccounting(ob)
 	if _, _, err := ob.ProcessDue(s.radiusClientConfig(), 16); err != nil {
 		log.Printf("netpilot radius outbox: persist error: %v", err)
 	}
@@ -548,11 +755,30 @@ func (s *Server) handleRadiusOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ob := s.ensureOutbox()
+	deferred := s.deferredAcctCount()
+	initErr := s.lastOutboxError()
 	if ob == nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "accounting outbox unavailable"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"available":      false,
+			"error":          "accounting outbox unavailable",
+			"last_error":     initErr,
+			"deferred_count": deferred,
+			"pending_count":  0,
+		})
 		return
 	}
-	writeJSON(w, http.StatusOK, ob.Status())
+	st := ob.Status()
+	writeJSON(w, http.StatusOK, struct {
+		radius.OutboxStatus
+		Available     bool   `json:"available"`
+		DeferredCount int    `json:"deferred_count,omitempty"`
+		InitError     string `json:"init_error,omitempty"`
+	}{
+		OutboxStatus:  st,
+		Available:     true,
+		DeferredCount: deferred,
+		InitError:     initErr,
+	})
 }
 
 func (s *Server) handleRadiusTest(w http.ResponseWriter, r *http.Request) {
