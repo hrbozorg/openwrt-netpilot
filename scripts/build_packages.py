@@ -336,7 +336,7 @@ def write_checksums(out_dir: pathlib.Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build NetPilot OpenWrt packages (.tar.gz, .ipk, .apk)")
-    parser.add_argument("--version", default="2.0.0", help="Package version (default: 2.0.0)")
+    parser.add_argument("--version", default="2.0.1", help="Package version (default: 2.0.1)")
     parser.add_argument("--release", default="1", help="Package release number (default: 1)")
     parser.add_argument("--arch", default="all", help="all or comma-separated Go targets: " + ", ".join(ARCH_MAP.keys()))
     parser.add_argument("--format", default="all", choices=["all", "tar", "ipk", "apk"], help="Output format")
