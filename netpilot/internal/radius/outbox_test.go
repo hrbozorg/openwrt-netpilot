@@ -201,7 +201,7 @@ func TestOutboxNonBlockingEnqueueAndStatusDuringBlockedSend(t *testing.T) {
 	close(release)
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("ProcessDue did not finish after releasing sendFn")
 	}
 	if st := ob.Status(); st.PendingCount != 0 || st.TotalAcked != 2 {

@@ -20,18 +20,19 @@ import (
 const maxBackupUploadBytes = 16 * 1024 * 1024
 
 var allowedStoreFiles = map[string]os.FileMode{
-	"config.json":            0600,
-	"users.json":             0600,
-	"devices.json":           0600,
-	"sessions.json":          0600,
-	"walled_garden.json":     0644,
-	"profiles.json":          0644,
-	"vouchers.json":          0600,
-	"mac_cookies.json":       0600,
-	"zones.json":             0644,
-	"accounting-outbox.json": 0600,
-	"accounting-state.json":  0600,
-	"accounting-txn.json":    0600,
+	"config.json":                    0600,
+	"users.json":                     0600,
+	"devices.json":                   0600,
+	"sessions.json":                  0600,
+	"walled_garden.json":             0644,
+	"profiles.json":                  0644,
+	"vouchers.json":                  0600,
+	"mac_cookies.json":               0600,
+	"zones.json":                     0644,
+	"accounting-outbox.json":         0600,
+	"accounting-state.json":          0600,
+	"accounting-txn.json":            0600,
+	"accounting-txn.quarantine.json": 0600,
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +67,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
-	outboxFiles := []string{"accounting-txn.json", "accounting-outbox.json", "accounting-state.json"}
+	outboxFiles := []string{"accounting-txn.quarantine.json", "accounting-txn.json", "accounting-outbox.json", "accounting-state.json"}
 	isOutboxFile := func(name string) bool {
 		for _, n := range outboxFiles {
 			if name == n {
@@ -111,6 +112,14 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		_ = tw.Close()
 		_ = gw.Close()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "snapshot accounting outbox failed: " + err.Error()})
+		return
+	}
+	if _, quarantined := acctSnapshot["accounting-txn.quarantine.json"]; quarantined {
+		_ = tw.Close()
+		_ = gw.Close()
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "accounting outbox is quarantined due to a corrupt or invalid transaction journal; refusing to export stale queue/state as a healthy backup",
+		})
 		return
 	}
 	for _, name := range outboxFiles {

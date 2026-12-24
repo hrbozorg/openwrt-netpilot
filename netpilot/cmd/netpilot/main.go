@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -28,6 +29,7 @@ const (
 	enforcerShutdownTimeout   = 5 * time.Second
 	accountingShutdownTimeout = 10 * time.Second
 	acctOffDeliveryTimeout    = 5 * time.Second
+	networkCleanupTimeout     = portal.DefaultNetworkCleanupTimeout
 )
 
 // requestTracker tracks active HTTP/HTTPS handlers so shutdown never closes the Store
@@ -128,7 +130,7 @@ type shutdownDeps struct {
 	stopEnf        func(time.Duration) error
 	shutAcct       func(time.Duration) error
 	acctOff        func(time.Duration) portal.AccountingOffReport
-	cleanupNet     func() error
+	cleanupNet     func(context.Context) error
 	closeStore     func() error
 	httpTimeout    time.Duration
 	handlerTimeout time.Duration
@@ -136,6 +138,7 @@ type shutdownDeps struct {
 	enfTimeout     time.Duration
 	acctTimeout    time.Duration
 	acctOffTimeout time.Duration
+	cleanupTimeout time.Duration
 }
 
 type shutdownReport struct {
@@ -207,6 +210,10 @@ func runShutdown(d shutdownDeps) shutdownReport {
 	acctOffTO := d.acctOffTimeout
 	if acctOffTO <= 0 {
 		acctOffTO = acctOffDeliveryTimeout
+	}
+	cleanupTO := d.cleanupTimeout
+	if cleanupTO <= 0 {
+		cleanupTO = networkCleanupTimeout
 	}
 
 	rep := shutdownReport{
@@ -323,8 +330,14 @@ func runShutdown(d shutdownDeps) shutdownReport {
 			switch offRep.Status {
 			case portal.AcctOffDisabled, portal.AcctOffDelivered:
 				// Clean accounting-off outcome.
+			case portal.AcctOffDeliveredCleanupIncomplete:
+				addIncomplete(fmt.Sprintf("Accounting-Off delivered & target files durable (id=%s), but journal cleanup incomplete: %v", offRep.EventID, offRep.Err))
 			case portal.AcctOffDeliveredPendingMaterialize:
 				addIncomplete(fmt.Sprintf("Accounting-Off delivered & ACK journaled (id=%s), but target-file materialization incomplete: %v", offRep.EventID, offRep.Err))
+			case portal.AcctOffDeliveredCommitUncertain:
+				addIncomplete(fmt.Sprintf("Accounting-Off delivered & ACK journal renamed (id=%s), but dir fsync failed (ACK durability uncertain): %v", offRep.EventID, offRep.Err))
+			case portal.AcctOffCommitUncertain:
+				addIncomplete(fmt.Sprintf("Accounting-Off journal renamed (id=%s), but dir fsync failed (durability uncertain): %v", offRep.EventID, offRep.Err))
 			case portal.AcctOffPersistedPendingDelivery:
 				addIncomplete(fmt.Sprintf("Accounting-Off persisted pending delivery (id=%s): %v", offRep.EventID, offRep.Err))
 			default:
@@ -333,17 +346,23 @@ func runShutdown(d shutdownDeps) shutdownReport {
 		}
 	}
 
-	// 7. Restore networking rules ONLY if no network-mutating consumer may still be active.
+	// 7. Restore networking rules ONLY if no network-mutating consumer may still be active,
+	// under ONE aggregate Context deadline covering all subsystems and commands.
 	networkConsumersUnsafe := !rep.HandlersExited || !rep.CoAExited || !rep.EnforcerExited
 	if d.cleanupNet != nil {
 		if networkConsumersUnsafe {
 			log.Printf("netpilot shutdown INCOMPLETE: skipping CleanupNetworking() while handler/CoA/enforcer may still be active (handlers=%v coa=%v enforcer=%v)",
 				rep.HandlersExited, rep.CoAExited, rep.EnforcerExited)
-		} else if cErr := d.cleanupNet(); cErr != nil {
-			rep.NetworkCleaned = false
-			addIncomplete(fmt.Sprintf("network cleanup incomplete: %v", cErr))
 		} else {
-			rep.NetworkCleaned = true
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cleanupTO)
+			cErr := d.cleanupNet(cleanupCtx)
+			cleanupCancel()
+			if cErr != nil {
+				rep.NetworkCleaned = false
+				addIncomplete(fmt.Sprintf("network cleanup incomplete: %v", cErr))
+			} else {
+				rep.NetworkCleaned = true
+			}
 		}
 	}
 
@@ -375,6 +394,15 @@ func main() {
 	}
 }
 
+func runStandaloneCleanup(ifaces []string, cleanupFn func([]string) error, out io.Writer) error {
+	if err := cleanupFn(ifaces); err != nil {
+		_, _ = fmt.Fprintf(out, "netpilot: network cleanup FAILED (ifaces=%v): %v\n", ifaces, err)
+		return fmt.Errorf("network cleanup failed: %w", err)
+	}
+	_, _ = fmt.Fprintf(out, "netpilot: network rules cleaned up (ifaces=%v)\n", ifaces)
+	return nil
+}
+
 func runMain() error {
 	handled, exitCode, daemonArgs := dispatchCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if handled {
@@ -400,9 +428,7 @@ func runMain() error {
 	ifaces := parseIfacesCSV(*iface)
 
 	if *cleanup {
-		portal.CleanupNetworking(ifaces)
-		log.Printf("netpilot: network rules cleaned up (ifaces=%v)", ifaces)
-		return nil
+		return runStandaloneCleanup(ifaces, portal.CleanupNetworking, os.Stderr)
 	}
 
 	store, err := db.Open(*dbPath)
@@ -521,7 +547,7 @@ func runMain() error {
 				acctOff: func(to time.Duration) portal.AccountingOffReport {
 					return srv.EmitAccountingOnOffReport("Accounting-Off", 6, to)
 				}, // CauseAdminReset
-				cleanupNet: srv.CleanupNetworking,
+				cleanupNet: srv.CleanupNetworkingContext,
 				closeStore: store.Close,
 			})
 			shutRep = rep

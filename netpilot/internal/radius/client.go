@@ -610,6 +610,9 @@ func ResolveNASIPv4StrictContext(ctx context.Context, server string, port int, o
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	var dialer net.Dialer

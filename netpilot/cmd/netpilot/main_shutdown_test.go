@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -102,7 +104,7 @@ func TestRunShutdownOrderAndAccountingGate(t *testing.T) {
 			record("accounting-off")
 			return srv.EmitAccountingOnOffReport("Accounting-Off", 6, to)
 		},
-		cleanupNet: func() error { record("cleanup-net"); return nil },
+		cleanupNet: func(context.Context) error { record("cleanup-net"); return nil },
 		closeStore: func() error { record("close-store"); return store.Close() },
 	})
 	if !rep.Clean || !rep.NetworkCleaned || !rep.StoreClosed {
@@ -321,7 +323,7 @@ func TestShutdownIncompleteSkipsStoreClose(t *testing.T) {
 		waitHandlers:   tracker.wait,
 		httpTimeout:    50 * time.Millisecond,
 		handlerTimeout: 50 * time.Millisecond,
-		cleanupNet: func() error {
+		cleanupNet: func(context.Context) error {
 			netCleaned.Store(true)
 			return nil
 		},
@@ -346,7 +348,7 @@ func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
 		var netCleaned, storeClosed atomic.Bool
 		rep := runShutdown(shutdownDeps{
 			waitCoA:    func(time.Duration) error { return context.DeadlineExceeded },
-			cleanupNet: func() error { netCleaned.Store(true); return nil },
+			cleanupNet: func(context.Context) error { netCleaned.Store(true); return nil },
 			closeStore: func() error { storeClosed.Store(true); return nil },
 		})
 		if rep.Clean || rep.CoAExited || rep.NetworkCleaned || rep.StoreClosed || netCleaned.Load() || storeClosed.Load() {
@@ -358,7 +360,7 @@ func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
 		var netCleaned, storeClosed atomic.Bool
 		rep := runShutdown(shutdownDeps{
 			stopEnf:    func(time.Duration) error { return context.DeadlineExceeded },
-			cleanupNet: func() error { netCleaned.Store(true); return nil },
+			cleanupNet: func(context.Context) error { netCleaned.Store(true); return nil },
 			closeStore: func() error { storeClosed.Store(true); return nil },
 		})
 		if rep.Clean || rep.EnforcerExited || rep.NetworkCleaned || rep.StoreClosed || netCleaned.Load() || storeClosed.Load() {
@@ -374,7 +376,7 @@ func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
 				acctOffCalled.Store(true)
 				return portal.AccountingOffReport{Status: portal.AcctOffDelivered}
 			},
-			cleanupNet: func() error { return nil },
+			cleanupNet: func(context.Context) error { return nil },
 			closeStore: func() error { storeClosed.Store(true); return nil },
 		})
 		if rep.Clean || rep.AccountingDrained || rep.StoreClosed || acctOffCalled.Load() || storeClosed.Load() {
@@ -391,7 +393,7 @@ func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
 					Err:     context.DeadlineExceeded,
 				}
 			},
-			cleanupNet: func() error { return nil },
+			cleanupNet: func(context.Context) error { return nil },
 			closeStore: func() error { return nil },
 		})
 		if rep.Clean || !rep.NetworkCleaned || !rep.StoreClosed {
@@ -411,7 +413,7 @@ func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
 					Err:     context.DeadlineExceeded,
 				}
 			},
-			cleanupNet: func() error { return nil },
+			cleanupNet: func(context.Context) error { return nil },
 			closeStore: func() error { return nil },
 		})
 		if rep.Clean || !rep.NetworkCleaned || !rep.StoreClosed {
@@ -419,13 +421,76 @@ func TestShutdownGatesCleanupOnCoAEnforcerAndAccountingTimeouts(t *testing.T) {
 		}
 	})
 
+	t.Run("acct_off_delivered_cleanup_incomplete_and_commit_uncertain", func(t *testing.T) {
+		for _, st := range []portal.AccountingOffStatus{
+			portal.AcctOffDeliveredCleanupIncomplete,
+			portal.AcctOffDeliveredCommitUncertain,
+			portal.AcctOffCommitUncertain,
+		} {
+			rep := runShutdown(shutdownDeps{
+				acctOff: func(time.Duration) portal.AccountingOffReport {
+					return portal.AccountingOffReport{Status: st, EventID: "nas-off-x", Err: errors.New("dirsync failed")}
+				},
+				cleanupNet: func(context.Context) error { return nil },
+				closeStore: func() error { return nil },
+			})
+			if rep.Clean || !rep.NetworkCleaned || !rep.StoreClosed {
+				t.Fatalf("expected Clean=false for status=%s, got %+v", st, rep)
+			}
+		}
+	})
+
 	t.Run("partial_network_cleanup_error_marks_network_cleaned_false_and_clean_false", func(t *testing.T) {
+		var sawDeadline bool
 		rep := runShutdown(shutdownDeps{
-			cleanupNet: func() error { return context.DeadlineExceeded },
+			cleanupTimeout: 250 * time.Millisecond,
+			cleanupNet: func(ctx context.Context) error {
+				_, sawDeadline = ctx.Deadline()
+				return context.DeadlineExceeded
+			},
 			closeStore: func() error { return nil },
 		})
+		if !sawDeadline {
+			t.Fatal("expected cleanupNet to receive a context with aggregate deadline")
+		}
 		if rep.Clean || rep.NetworkCleaned || !rep.StoreClosed {
 			t.Fatalf("expected NetworkCleaned=false and Clean=false on cleanup error, got %+v", rep)
 		}
 	})
+}
+
+func TestStandaloneCleanupErrorHandling(t *testing.T) {
+	t.Run("success_prints_cleaned_message", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := runStandaloneCleanup([]string{"br-lan"}, func([]string) error { return nil }, &buf)
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if !bytes.Contains(buf.Bytes(), []byte("network rules cleaned up")) {
+			t.Fatalf("expected success message, got %q", buf.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"nft_permission_denied", errors.New("nft delete table inet netpilot: operation not permitted")},
+		{"tc_timeout", errors.Join(errors.New("tc class show dev br-lan"), context.DeadlineExceeded)},
+		{"uci_commit_failure", errors.New("uci commit dhcp: exit status 1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			err := runStandaloneCleanup([]string{"br-lan"}, func([]string) error { return tc.err }, &buf)
+			if err == nil {
+				t.Fatalf("expected non-nil error for %s", tc.name)
+			}
+			if bytes.Contains(buf.Bytes(), []byte("network rules cleaned up")) {
+				t.Fatalf("must NEVER print success message on failure: %q", buf.String())
+			}
+			if !bytes.Contains(buf.Bytes(), []byte("FAILED")) {
+				t.Fatalf("expected failure message in output: %q", buf.String())
+			}
+		})
+	}
 }

@@ -18,14 +18,43 @@ import (
 )
 
 const (
-	outboxFileName         = "accounting-outbox.json"
-	outboxStateFileName    = "accounting-state.json"
-	outboxTxnFileName      = "accounting-txn.json"
-	outboxLockFileName     = ".accounting-outbox.lock"
-	DefaultOutboxMaxEvents = 512
-	outboxBaseBackoff      = 2 * time.Second
-	outboxMaxBackoff       = 5 * time.Minute
+	outboxFileName           = "accounting-outbox.json"
+	outboxStateFileName      = "accounting-state.json"
+	outboxTxnFileName        = "accounting-txn.json"
+	outboxQuarantineFileName = "accounting-txn.quarantine.json"
+	outboxLockFileName       = ".accounting-outbox.lock"
+	DefaultOutboxMaxEvents   = 512
+	outboxBaseBackoff        = 2 * time.Second
+	outboxMaxBackoff         = 5 * time.Minute
 )
+
+// CommitStage precisely distinguishes transaction durability and finalization states.
+type CommitStage string
+
+const (
+	CommitStageNone                CommitStage = "not_committed"
+	CommitStageTxnRenamedUncertain CommitStage = "txn_renamed_dirsync_uncertain"
+	CommitStageTxnDurable          CommitStage = "txn_durable_targets_incomplete"
+	CommitStageTargetsDurable      CommitStage = "targets_durable_cleanup_incomplete"
+	CommitStageFinalized           CommitStage = "finalized"
+)
+
+// IsDurable reports whether the transaction journal and its parent directory entry are confirmed durable.
+func (s CommitStage) IsDurable() bool {
+	return s == CommitStageTxnDurable || s == CommitStageTargetsDurable || s == CommitStageFinalized
+}
+
+// WasRenamed reports whether accounting-txn.json was renamed into place (commit may be durable or uncertain).
+func (s CommitStage) WasRenamed() bool {
+	return s != "" && s != CommitStageNone
+}
+
+type outboxQuarantine struct {
+	Version    int    `json:"version"`
+	Reason     string `json:"reason"`
+	BackupFile string `json:"backup_file,omitempty"`
+	DetectedAt string `json:"detected_at"`
+}
 
 // outboxTxn is the single atomic write-ahead commit record written and fsynced BEFORE
 // materializing accounting-outbox.json and accounting-state.json.
@@ -80,21 +109,23 @@ type AccountingState struct {
 
 // OutboxStatus summarizes the live persistent Accounting Outbox for CLI and API diagnostics.
 type OutboxStatus struct {
-	Dir             string `json:"dir"`
-	PendingCount    int    `json:"pending_count"`
-	MaxEvents       int    `json:"max_events"`
-	OldestCreatedAt string `json:"oldest_created_at,omitempty"`
-	NextRetryAt     string `json:"next_retry_at,omitempty"`
-	LastSentAt      string `json:"last_sent_at,omitempty"`
-	LastAckAt       string `json:"last_ack_at,omitempty"`
-	LastOnAt        string `json:"last_on_at,omitempty"`
-	LastOffAt       string `json:"last_off_at,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
-	TotalEnqueued   uint64 `json:"total_enqueued"`
-	TotalAcked      uint64 `json:"total_acked"`
-	TotalRetries    uint64 `json:"total_retries"`
-	OverflowCount   uint64 `json:"overflow_count"`
-	CorruptBackups  uint64 `json:"corrupt_backups,omitempty"`
+	Dir              string `json:"dir"`
+	PendingCount     int    `json:"pending_count"`
+	MaxEvents        int    `json:"max_events"`
+	OldestCreatedAt  string `json:"oldest_created_at,omitempty"`
+	NextRetryAt      string `json:"next_retry_at,omitempty"`
+	LastSentAt       string `json:"last_sent_at,omitempty"`
+	LastAckAt        string `json:"last_ack_at,omitempty"`
+	LastOnAt         string `json:"last_on_at,omitempty"`
+	LastOffAt        string `json:"last_off_at,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
+	TotalEnqueued    uint64 `json:"total_enqueued"`
+	TotalAcked       uint64 `json:"total_acked"`
+	TotalRetries     uint64 `json:"total_retries"`
+	OverflowCount    uint64 `json:"overflow_count"`
+	CorruptBackups   uint64 `json:"corrupt_backups,omitempty"`
+	Quarantined      bool   `json:"quarantined,omitempty"`
+	QuarantineReason string `json:"quarantine_reason,omitempty"`
 }
 
 type deliveryOutcome struct {
@@ -125,14 +156,15 @@ type AccountingOutbox struct {
 	saveHookFn   func(stage, name string) error // test-only fault-injection hook
 }
 
-// EventDeliveryResult reports the exact persistence and acknowledgment state of a targeted delivery.
+// EventDeliveryResult reports the exact persistence, commit-stage, and acknowledgment state of a targeted delivery.
 type EventDeliveryResult struct {
-	Acked          bool  // true when the RADIUS server acknowledged the exact target event
-	Committed      bool  // true when the ACK/retry transition passed the journal commit point
-	Pending        bool  // true when the event remains pending delivery in the Outbox
-	AlreadyAbsent  bool  // true when the event was not found in the Outbox
-	MaterializeErr error // non-nil when ACK was durably journaled but target/cleanup fsync failed
-	Err            error
+	Acked         bool        // true when the RADIUS server acknowledged the exact target event
+	Stage         CommitStage // exact commit stage of the ACK/retry journal transition
+	Committed     bool        // true when stage.WasRenamed() (journal renamed; see Stage for certainty)
+	Pending       bool        // true when the event remains pending delivery in the Outbox
+	AlreadyAbsent bool        // true when the event was not found in the Outbox
+	CommitErr     error       // non-nil when ACK/retry commit was uncertain or incomplete after rename
+	Err           error
 }
 
 // NewAccountingOutbox opens (or recovers) the persistent Accounting Outbox inside dir.
@@ -237,14 +269,59 @@ func validateOutboxTxn(txn outboxTxn) error {
 	return nil
 }
 
+func (o *AccountingOutbox) writeQuarantineLocked(reason, backupFile string) error {
+	q := outboxQuarantine{
+		Version:    1,
+		Reason:     reason,
+		BackupFile: backupFile,
+		DetectedAt: o.nowFn().Format(time.RFC3339),
+	}
+	if err := o.saveJSONLocked(outboxQuarantineFileName, q, 0600); err != nil {
+		return err
+	}
+	if dErr := o.syncDirLocked("quarantine"); dErr != nil {
+		return fmt.Errorf("fsync outbox directory after quarantine marker: %w", dErr)
+	}
+	return nil
+}
+
+func (o *AccountingOutbox) readQuarantineStatus() (bool, string) {
+	qPath := filepath.Join(o.dir, outboxQuarantineFileName)
+	b, err := os.ReadFile(qPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("unreadable quarantine marker %s: %v", outboxQuarantineFileName, err)
+	}
+	var q outboxQuarantine
+	if jErr := json.Unmarshal(b, &q); jErr != nil || strings.TrimSpace(q.Reason) == "" {
+		return true, fmt.Sprintf("quarantine marker %s present (unparsed)", outboxQuarantineFileName)
+	}
+	if q.BackupFile != "" {
+		return true, fmt.Sprintf("%s (backup=%s)", q.Reason, q.BackupFile)
+	}
+	return true, q.Reason
+}
+
 func (o *AccountingOutbox) loadLocked() error {
+	// Phase -1: persistent quarantine check. Once a corrupt/invalid transaction journal is
+	// quarantined, ALL subsequent operations fail closed until explicit operator recovery.
+	if qActive, qReason := o.readQuarantineStatus(); qActive {
+		return fmt.Errorf("accounting outbox QUARANTINED (%s); refusing to load stale outbox/state files", qReason)
+	}
+
 	// Phase 0: if a write-ahead transaction journal exists, replay it ONLY if fully valid.
-	// Any empty, corrupt, truncated, unsupported, or inconsistent journal FAILS CLOSED so
-	// recovery never silently falls back to stale outbox/state files.
+	// Any empty, corrupt, truncated, unsupported, or inconsistent journal writes a durable
+	// quarantine marker and FAILS CLOSED so recovery never silently falls back to stale files.
 	txnPath := filepath.Join(o.dir, outboxTxnFileName)
 	if tb, tErr := os.ReadFile(txnPath); tErr == nil {
 		if len(strings.TrimSpace(string(tb))) == 0 {
-			return fmt.Errorf("empty %s detected; refusing to delete journal or fall back to stale outbox files", outboxTxnFileName)
+			reason := fmt.Sprintf("empty %s detected", outboxTxnFileName)
+			if qErr := o.writeQuarantineLocked(reason, outboxTxnFileName); qErr != nil {
+				return fmt.Errorf("%s and failed to write quarantine marker: %w", reason, qErr)
+			}
+			return fmt.Errorf("%s; quarantined and refusing to delete journal or fall back to stale outbox files", reason)
 		}
 		var txn outboxTxn
 		if jErr := json.Unmarshal(tb, &txn); jErr != nil {
@@ -252,11 +329,20 @@ func (o *AccountingOutbox) loadLocked() error {
 			if pErr != nil {
 				return fmt.Errorf("corrupt %s and failed to preserve backup: %w (original: %v)", outboxTxnFileName, pErr, jErr)
 			}
-			return fmt.Errorf("corrupt %s preserved at %s; refusing to fall back to stale outbox files: %v",
+			_ = o.syncDirLocked("preserve_corrupt")
+			reason := fmt.Sprintf("corrupt %s: %v", outboxTxnFileName, jErr)
+			if qErr := o.writeQuarantineLocked(reason, filepath.Base(backupPath)); qErr != nil {
+				return fmt.Errorf("%s preserved at %s, but failed to write quarantine marker: %w", reason, filepath.Base(backupPath), qErr)
+			}
+			return fmt.Errorf("corrupt %s preserved at %s and quarantined; refusing to fall back to stale outbox files: %v",
 				outboxTxnFileName, filepath.Base(backupPath), jErr)
 		}
 		if vErr := validateOutboxTxn(txn); vErr != nil {
-			return fmt.Errorf("invalid %s; refusing to fall back to stale outbox files: %w", outboxTxnFileName, vErr)
+			reason := fmt.Sprintf("invalid %s: %v", outboxTxnFileName, vErr)
+			if qErr := o.writeQuarantineLocked(reason, outboxTxnFileName); qErr != nil {
+				return fmt.Errorf("%s and failed to write quarantine marker: %w", reason, qErr)
+			}
+			return fmt.Errorf("%s; quarantined and refusing to fall back to stale outbox files", reason)
 		}
 		if txn.State.NextSeqBySess == nil {
 			txn.State.NextSeqBySess = map[string]uint64{}
@@ -381,14 +467,16 @@ func (o *AccountingOutbox) removeTxnLocked() error {
 }
 
 // commitLocked atomically commits (events, state) across both accounting-outbox.json and
-// accounting-state.json using accounting-txn.json + POSIX parent directory fsync:
-//  1. Write + fsync temp journal, atomically rename to accounting-txn.json.
-//  2. Fsync parent directory so the journal entry itself is crash-durable.
-//     If directory fsync fails AFTER rename, committed==true (uncertain/possibly durable)
-//     and accounting-txn.json is preserved — NEVER falsely reported as definitely uncommitted.
-//  3. Materialize accounting-outbox.json and accounting-state.json, then fsync parent dir.
-//  4. Remove accounting-txn.json, then fsync parent dir.
-func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState AccountingState) (committed bool, err error) {
+// accounting-state.json using accounting-txn.json + POSIX parent directory fsync.
+// NOTE: Synchronous POSIX fsync() and directory fsync() calls cannot be forcibly interrupted
+// by Go context cancellation; callers check ctx.Err() before starting commitLocked.
+// Returned CommitStage distinguishes:
+//   - CommitStageNone: journal rename did not occur; target files untouched.
+//   - CommitStageTxnRenamedUncertain: journal renamed, but parent dir fsync failed (durability uncertain).
+//   - CommitStageTxnDurable: journal + dir entry durable, but target materialization/dir fsync failed.
+//   - CommitStageTargetsDurable: targets + dir entries durable, but journal removal/dir fsync failed.
+//   - CommitStageFinalized: targets durable, journal removed and parent dir fsynced.
+func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState AccountingState) (stage CommitStage, err error) {
 	if nextEvents == nil {
 		nextEvents = []AccountingEvent{}
 	}
@@ -401,7 +489,7 @@ func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState 
 		State:      nextState,
 	}
 	if wErr := o.saveJSONLocked(outboxTxnFileName, txn, 0600); wErr != nil {
-		return false, wErr
+		return CommitStageNone, wErr
 	}
 	// From this point onward, accounting-txn.json has been renamed into place.
 	// Preserve the journal on any subsequent error and never report definitely uncommitted.
@@ -409,16 +497,16 @@ func (o *AccountingOutbox) commitLocked(nextEvents []AccountingEvent, nextState 
 	o.state = nextState
 
 	if dErr := o.syncDirLocked(outboxTxnFileName); dErr != nil {
-		return true, fmt.Errorf("journal %s renamed (gen=%d) but parent dir fsync failed (durability uncertain; journal preserved): %w", outboxTxnFileName, nextState.Generation, dErr)
+		return CommitStageTxnRenamedUncertain, fmt.Errorf("journal %s renamed (gen=%d) but parent dir fsync failed (durability uncertain; journal preserved): %w", outboxTxnFileName, nextState.Generation, dErr)
 	}
 
 	if mErr := o.materializeLocked(nextEvents, nextState); mErr != nil {
-		return true, fmt.Errorf("transaction committed (gen=%d) in %s, but materializing outbox files failed: %w", nextState.Generation, outboxTxnFileName, mErr)
+		return CommitStageTxnDurable, fmt.Errorf("transaction durable in %s (gen=%d), but materializing outbox files failed: %w", outboxTxnFileName, nextState.Generation, mErr)
 	}
 	if rErr := o.removeTxnLocked(); rErr != nil {
-		return true, fmt.Errorf("transaction committed & materialized (gen=%d), but journal cleanup failed: %w", nextState.Generation, rErr)
+		return CommitStageTargetsDurable, fmt.Errorf("targets materialized & durable (gen=%d), but journal cleanup failed: %w", nextState.Generation, rErr)
 	}
-	return true, nil
+	return CommitStageFinalized, nil
 }
 
 // preserveCorruptLocked moves path to a collision-free backup filename (<path>.corrupt.<unix>.<n>).
@@ -641,32 +729,31 @@ func lockMutexContext(ctx context.Context, mu *sync.Mutex) error {
 	}
 }
 
-// EnqueueContext durably persists one event bounded by ctx across in-process mutex,
-// cross-process flock, reload, and atomic journal commit.
-// Returns (savedEvent, eventCommitted, err). eventCommitted==true means THIS EVENT
-// passed the journal rename (even if post-commit dir fsync or materialization returned
-// an error). If only OverflowCount was persisted because the queue was full,
-// eventCommitted is false.
-func (o *AccountingOutbox) EnqueueContext(ctx context.Context, ev AccountingEvent) (AccountingEvent, bool, error) {
-	saved, committed, err := o.enqueueBatchContext(ctx, []AccountingEvent{ev})
+// EnqueueContext durably persists one event bounded by ctx across cancellable lock acquisition,
+// reload, and journal commit (note: synchronous POSIX fsync syscalls inside commitLocked cannot
+// be forcibly interrupted once started).
+// Returns (savedEvent, stage, err). If only OverflowCount was persisted because the queue was
+// full, stage is CommitStageNone for this event.
+func (o *AccountingOutbox) EnqueueContext(ctx context.Context, ev AccountingEvent) (AccountingEvent, CommitStage, error) {
+	saved, stage, err := o.enqueueBatchContext(ctx, []AccountingEvent{ev})
 	if len(saved) == 1 {
-		return saved[0], committed, err
+		return saved[0], stage, err
 	}
-	return AccountingEvent{}, false, err
+	return AccountingEvent{}, CommitStageNone, err
 }
 
-func (o *AccountingOutbox) enqueueBatchContext(ctx context.Context, evs []AccountingEvent) ([]AccountingEvent, bool, error) {
+func (o *AccountingOutbox) enqueueBatchContext(ctx context.Context, evs []AccountingEvent) ([]AccountingEvent, CommitStage, error) {
 	if len(evs) == 0 {
-		return nil, false, nil
+		return nil, CommitStageNone, nil
 	}
 	if err := lockMutexContext(ctx, &o.mu); err != nil {
-		return nil, false, err
+		return nil, CommitStageNone, err
 	}
 	defer o.mu.Unlock()
 	now := o.nowFn()
 
 	var confirmed []AccountingEvent
-	var committed bool
+	stage := CommitStageNone
 	var batchErr error
 	err := db.WithDirLockContext(ctx, o.dir, outboxLockFileName, func() error {
 		if err := o.loadLocked(); err != nil {
@@ -698,28 +785,31 @@ func (o *AccountingOutbox) enqueueBatchContext(ctx context.Context, evs []Accoun
 		}
 
 		if eventsChanged || stateChanged {
+			// Do not begin a synchronous commit after the deadline has already expired.
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
+			}
 			var cErr error
-			committed, cErr = o.commitLocked(nextEvents, nextState)
-			if committed {
+			stage, cErr = o.commitLocked(nextEvents, nextState)
+			if stage.WasRenamed() {
 				confirmed = localConfirmed
 			}
 			if cErr != nil {
 				return cErr
 			}
 		} else {
-			committed = true
+			stage = CommitStageFinalized
 			confirmed = localConfirmed
 		}
 		return nil
 	})
 	if err != nil {
 		if len(confirmed) > 0 {
-			// Batch IS durably committed in accounting-txn.json; never report as fully uncommitted.
-			return confirmed, committed, err
+			return confirmed, stage, err
 		}
-		return nil, committed, err
+		return nil, CommitStageNone, err
 	}
-	return confirmed, committed, batchErr
+	return confirmed, stage, batchErr
 }
 
 func (o *AccountingOutbox) EnqueueBatch(evs []AccountingEvent) ([]AccountingEvent, error) {
@@ -944,7 +1034,7 @@ func (o *AccountingOutbox) TryProcessEvent(cfg ClientConfig, targetID string, ti
 		return false, false, nil
 	}
 	if res.Acked && res.Committed {
-		return true, false, res.MaterializeErr
+		return true, false, res.CommitErr
 	}
 	return false, res.Pending, res.Err
 }
@@ -1015,6 +1105,17 @@ func (o *AccountingOutbox) TryProcessEventContext(ctx context.Context, cfg Clien
 			return EventDeliveryResult{AlreadyAbsent: true}
 		}
 
+		// Preserve strict per-key retry backoff: never retry or bypass a head event whose
+		// persisted NextRetryAt is still in the future.
+		if head.NextRetryAt != "" {
+			if nr, pErr := time.Parse(time.RFC3339, head.NextRetryAt); pErr == nil && o.now().Before(nr) {
+				return EventDeliveryResult{
+					Pending: true,
+					Err:     fmt.Errorf("head event %s (%s) is delayed until %s; preserving strict FIFO backoff", head.ID, head.StatusType, head.NextRetryAt),
+				}
+			}
+		}
+
 		// Perform strictly ONE attempt bounded by the shared ctx deadline.
 		sendCfg := cfg
 		if dl, hasDL := ctx.Deadline(); hasDL {
@@ -1038,10 +1139,10 @@ func (o *AccountingOutbox) TryProcessEventContext(ctx context.Context, cfg Clien
 
 		// Persist ACK or retry metadata using the remaining context budget (with a short fallback
 		// only if ctx was already canceled? No — honor the shared shutdown deadline strictly!).
-		var committed bool
+		var stage CommitStage
 		if err := lockMutexContext(ctx, &o.mu); err != nil {
 			if sendErr == nil && head.ID == targetID {
-				return EventDeliveryResult{Acked: true, Committed: false, Pending: true, Err: fmt.Errorf("event %s acknowledged by server, but ACK lock timed out: %w", targetID, err)}
+				return EventDeliveryResult{Acked: true, Stage: CommitStageNone, Committed: false, Pending: true, Err: fmt.Errorf("event %s acknowledged by server, but ACK lock timed out: %w", targetID, err)}
 			}
 			return EventDeliveryResult{Pending: true, Err: err}
 		}
@@ -1084,35 +1185,42 @@ func (o *AccountingOutbox) TryProcessEventContext(ctx context.Context, cfg Clien
 					nextEvents[idx].NextRetryAt = sendTime.Add(backoff).Format(time.RFC3339)
 				}
 			}
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
+			}
 			var cErr error
-			committed, cErr = o.commitLocked(nextEvents, nextState)
+			stage, cErr = o.commitLocked(nextEvents, nextState)
 			return cErr
 		})
 		o.mu.Unlock()
 
+		committed := stage.WasRenamed()
 		if sendErr != nil {
 			if head.ID != targetID {
 				return EventDeliveryResult{
 					Pending:   true,
+					Stage:     stage,
 					Committed: committed,
 					Err:       fmt.Errorf("blocked behind older %s event (%s); preserving strict NAS FIFO order: %v", head.StatusType, head.ID, sendErr),
 				}
 			}
-			return EventDeliveryResult{Pending: true, Committed: committed, Err: sendErr}
+			return EventDeliveryResult{Pending: true, Stage: stage, Committed: committed, Err: sendErr}
 		}
 
 		// Head event was acknowledged by the RADIUS server.
 		if head.ID == targetID {
 			if committed {
 				return EventDeliveryResult{
-					Acked:          true,
-					Committed:      true,
-					Pending:        false,
-					MaterializeErr: persistErr,
+					Acked:     true,
+					Stage:     stage,
+					Committed: true,
+					Pending:   false,
+					CommitErr: persistErr,
 				}
 			}
 			return EventDeliveryResult{
 				Acked:     true,
+				Stage:     stage,
 				Committed: false,
 				Pending:   true,
 				Err:       fmt.Errorf("event %s acknowledged by server, but ACK commit failed: %w", targetID, persistErr),
@@ -1121,7 +1229,7 @@ func (o *AccountingOutbox) TryProcessEventContext(ctx context.Context, cfg Clien
 
 		// An older event ahead of targetID succeeded; if committing its removal failed, stop safely.
 		if persistErr != nil && !committed {
-			return EventDeliveryResult{Pending: true, Err: fmt.Errorf("failed committing ack for older event %s: %w", head.ID, persistErr)}
+			return EventDeliveryResult{Pending: true, Stage: stage, Err: fmt.Errorf("failed committing ack for older event %s: %w", head.ID, persistErr)}
 		}
 	}
 }
@@ -1155,6 +1263,11 @@ func (o *AccountingOutbox) Status() OutboxStatus {
 		TotalRetries:   o.state.TotalRetries,
 		OverflowCount:  o.state.OverflowCount,
 		CorruptBackups: o.state.CorruptBackups,
+	}
+	if qActive, qReason := o.readQuarantineStatus(); qActive {
+		st.Quarantined = true
+		st.QuarantineReason = qReason
+		st.LastError = "QUARANTINED: " + qReason
 	}
 	if len(o.events) > 0 {
 		st.OldestCreatedAt = o.events[0].CreatedAt

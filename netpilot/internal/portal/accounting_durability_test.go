@@ -822,3 +822,102 @@ func TestBackupAccountingSnapshotConsistency(t *testing.T) {
 		}
 	}
 }
+
+func TestQuarantinedOutboxAndBackupEndpointsFailClosed(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "quar.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Create valid legacy outbox then corrupt the transaction journal.
+	ob, err := radius.NewAccountingOutbox(store.Dir(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ob.Enqueue(radius.AccountingEvent{ID: "q-seed", SessionID: "s1", StatusType: "Start", EventTime: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.Dir(), "accounting-txn.json"), []byte("{bad-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Opening fails closed and writes accounting-txn.quarantine.json.
+	if _, err := radius.NewAccountingOutbox(store.Dir(), 16); err == nil {
+		t.Fatal("expected NewAccountingOutbox to fail closed on corrupt journal")
+	}
+
+	srv := NewServer(store, []string{"br-lan"}, "strong-quar-secret-01", t.TempDir())
+	srv.Outbox = ob
+	srv.DisableAuth = true
+
+	// GET /api/radius/outbox must return 503 with quarantined=true.
+	rec1 := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/radius/outbox", nil))
+	if rec1.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for quarantined outbox, got %d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var outboxResp struct {
+		Available        bool   `json:"available"`
+		Quarantined      bool   `json:"quarantined"`
+		QuarantineReason string `json:"quarantine_reason"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &outboxResp); err != nil {
+		t.Fatal(err)
+	}
+	if outboxResp.Available || !outboxResp.Quarantined || outboxResp.QuarantineReason == "" {
+		t.Fatalf("unexpected quarantined outbox payload: %+v", outboxResp)
+	}
+
+	// GET /api/backup must refuse with 409 Conflict instead of exporting stale queue/state.
+	rec2 := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/backup", nil))
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for backup when outbox quarantined, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestAccountingOffSharedDeadlineSkipsPostExpiryWork(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "exp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ob, err := radius.NewAccountingOutbox(store.Dir(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sendCalls atomic.Int64
+	ob.SetSendFunc(func(_ radius.ClientConfig, _ radius.AccountingEvent) error {
+		sendCalls.Add(1)
+		return nil
+	})
+	srv := NewServer(store, []string{"br-lan"}, "strong-exp-secret-01", t.TempDir())
+	srv.Mode = "captive_portal"
+	srv.RadiusMode = "external"
+	srv.RadiusAcctOnOff = true
+	srv.RadiusServer = "198.51.100.10" // non-loopback without explicit NAS IP
+	srv.Outbox = ob
+
+	// With the dir lock held past the tiny shared timeout, Accounting-Off must abort before
+	// attempting DNS/NAS-IP resolution or UDP send.
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		_ = db.WithDirLock(store.Dir(), ".accounting-outbox.lock", func() error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	rep := srv.EmitAccountingOnOffReport("Accounting-Off", 6, 40*time.Millisecond)
+	if rep.Status != AcctOffPersistFailed || rep.Err == nil {
+		t.Fatalf("expected persist_failed on expired shared deadline, got %+v", rep)
+	}
+	if sendCalls.Load() != 0 {
+		t.Fatalf("expected 0 UDP send attempts after deadline expired, got %d", sendCalls.Load())
+	}
+}

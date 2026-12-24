@@ -33,9 +33,9 @@ func TestOutboxTxnJournalFaultInjectionAndRecovery(t *testing.T) {
 			}
 			return nil
 		}
-		saved, committed, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "fail-1", SessionID: "s2", StatusType: "Start", EventTime: 2})
-		if err == nil || committed || saved.ID != "" {
-			t.Fatalf("expected uncommitted error when txn write fails, got saved=%+v committed=%v err=%v", saved, committed, err)
+		saved, stage, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "fail-1", SessionID: "s2", StatusType: "Start", EventTime: 2})
+		if err == nil || stage != CommitStageNone || stage.WasRenamed() || stage.IsDurable() || saved.ID != "" {
+			t.Fatalf("expected uncommitted CommitStageNone error when txn write fails, got saved=%+v stage=%s err=%v", saved, stage, err)
 		}
 		ob.saveHookFn = nil
 
@@ -63,9 +63,9 @@ func TestOutboxTxnJournalFaultInjectionAndRecovery(t *testing.T) {
 			}
 			return nil
 		}
-		saved, committed, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "fail-r", SessionID: "s2", StatusType: "Start", EventTime: 2})
-		if err == nil || committed || saved.ID != "" {
-			t.Fatalf("expected uncommitted error when txn rename fails, got saved=%+v committed=%v err=%v", saved, committed, err)
+		saved, stage, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "fail-r", SessionID: "s2", StatusType: "Start", EventTime: 2})
+		if err == nil || stage != CommitStageNone || stage.WasRenamed() || stage.IsDurable() || saved.ID != "" {
+			t.Fatalf("expected uncommitted CommitStageNone error when txn rename fails, got saved=%+v stage=%s err=%v", saved, stage, err)
 		}
 		ob.saveHookFn = nil
 
@@ -79,18 +79,20 @@ func TestOutboxTxnJournalFaultInjectionAndRecovery(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name      string
-		failStage string
-		failName  string
-		keepTxn   bool
+		name        string
+		failStage   string
+		failName    string
+		wantStage   CommitStage
+		wantDurable bool
+		keepTxn     bool
 	}{
-		{"dirsync_fails_after_txn_rename", "dirsync", outboxTxnFileName, true},
-		{"events_materialize_fails", "write", outboxFileName, true},
-		{"events_rename_ok_state_temp_write_fails", "write", outboxStateFileName, true},
-		{"events_rename_ok_state_rename_fails", "rename", outboxStateFileName, true},
-		{"dirsync_fails_after_target_materialize", "dirsync", "targets", true},
-		{"txn_remove_fails_after_materialize", "remove", outboxTxnFileName, true},
-		{"dirsync_fails_after_txn_remove", "dirsync", outboxTxnFileName + ":remove", false},
+		{"dirsync_fails_after_txn_rename", "dirsync", outboxTxnFileName, CommitStageTxnRenamedUncertain, false, true},
+		{"events_materialize_fails", "write", outboxFileName, CommitStageTxnDurable, true, true},
+		{"events_rename_ok_state_temp_write_fails", "write", outboxStateFileName, CommitStageTxnDurable, true, true},
+		{"events_rename_ok_state_rename_fails", "rename", outboxStateFileName, CommitStageTxnDurable, true, true},
+		{"dirsync_fails_after_target_materialize", "dirsync", "targets", CommitStageTxnDurable, true, true},
+		{"txn_remove_fails_after_materialize", "remove", outboxTxnFileName, CommitStageTargetsDurable, true, true},
+		{"dirsync_fails_after_txn_remove", "dirsync", outboxTxnFileName + ":remove", CommitStageTargetsDurable, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -107,12 +109,13 @@ func TestOutboxTxnJournalFaultInjectionAndRecovery(t *testing.T) {
 				}
 				return nil
 			}
-			saved, committed, err := ob.enqueueBatchContext(context.Background(), []AccountingEvent{
+			saved, stage, err := ob.enqueueBatchContext(context.Background(), []AccountingEvent{
 				{ID: "e-2", SessionID: "s1", StatusType: "Interim-Update", BytesIn: 512, EventTime: 2},
 				{ID: "e-3", SessionID: "s2", StatusType: "Start", EventTime: 3},
 			})
-			if !committed || len(saved) != 2 || err == nil {
-				t.Fatalf("post-rename failure MUST report committed=true with confirmed events and err: saved=%d committed=%v err=%v", len(saved), committed, err)
+			if stage != tc.wantStage || !stage.WasRenamed() || stage.IsDurable() != tc.wantDurable || len(saved) != 2 || err == nil {
+				t.Fatalf("unexpected post-rename stage result: got stage=%s (durable=%v) saved=%d err=%v; want stage=%s (durable=%v)",
+					stage, stage.IsDurable(), len(saved), err, tc.wantStage, tc.wantDurable)
 			}
 			// Preserve journal on any pre-remove failure.
 			_, statErr := os.Stat(filepath.Join(dir, outboxTxnFileName))
@@ -227,8 +230,16 @@ func TestOutboxTxnJournalFailClosedOnCorruptOrUnsupported(t *testing.T) {
 			if err := os.WriteFile(txnPath, []byte(tc.content), 0600); err != nil {
 				t.Fatal(err)
 			}
+			// First open MUST fail closed and persist quarantine marker.
 			if _, err := NewAccountingOutbox(dir, 16); err == nil {
 				t.Fatalf("expected NewAccountingOutbox to FAIL CLOSED for %s", tc.name)
+			}
+			if _, err := os.Stat(filepath.Join(dir, outboxQuarantineFileName)); err != nil {
+				t.Fatalf("expected persistent quarantine marker %s created for %s: %v", outboxQuarantineFileName, tc.name, err)
+			}
+			// Second open MUST ALSO fail closed (no stale-file fallback).
+			if _, err := NewAccountingOutbox(dir, 16); err == nil {
+				t.Fatalf("expected SECOND NewAccountingOutbox to remain quarantined for %s", tc.name)
 			}
 			// Stale outbox file must NOT have been modified or replaced.
 			afterEvents, err := os.ReadFile(filepath.Join(dir, outboxFileName))
@@ -272,9 +283,9 @@ func TestOutboxDeadlineAwareLockingAndSingleAttemptUDP(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		_, committed, err := ob.EnqueueContext(ctx, AccountingEvent{ID: "dl-1", StatusType: "Accounting-Off", TermCause: 6, EventTime: 1})
-		if err == nil || committed {
-			t.Fatalf("expected uncommitted deadline error while dir lock held, got committed=%v err=%v", committed, err)
+		_, stage, err := ob.EnqueueContext(ctx, AccountingEvent{ID: "dl-1", StatusType: "Accounting-Off", TermCause: 6, EventTime: 1})
+		if err == nil || stage != CommitStageNone || stage.WasRenamed() {
+			t.Fatalf("expected uncommitted deadline error while dir lock held, got stage=%s err=%v", stage, err)
 		}
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("EnqueueContext did not respect deadline while dir lock held: %s", elapsed)
@@ -306,9 +317,9 @@ func TestOutboxDeadlineAwareLockingAndSingleAttemptUDP(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		_, committed, err := ob.EnqueueContext(ctx, AccountingEvent{ID: "fl-1", StatusType: "Accounting-Off", TermCause: 6, EventTime: 1})
-		if err == nil || committed {
-			t.Fatalf("expected uncommitted deadline error while cross-process flock held, got committed=%v err=%v", committed, err)
+		_, stage, err := ob.EnqueueContext(ctx, AccountingEvent{ID: "fl-1", StatusType: "Accounting-Off", TermCause: 6, EventTime: 1})
+		if err == nil || stage != CommitStageNone || stage.WasRenamed() {
+			t.Fatalf("expected uncommitted deadline error while cross-process flock held, got stage=%s err=%v", stage, err)
 		}
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("EnqueueContext did not respect cross-process flock deadline: %s", elapsed)
@@ -409,6 +420,8 @@ func TestOutboxStrictNASLifecycleOrdering(t *testing.T) {
 		}
 		order = nil
 		allowOn.Store(true)
+		// Advance past persisted backoff so the older Accounting-On is eligible for retry.
+		re.nowFn = func() time.Time { return time.Now().UTC().Add(10 * time.Second) }
 		re.SetSendFunc(func(_ ClientConfig, ev AccountingEvent) error {
 			order = append(order, ev.ID)
 			return nil
@@ -445,7 +458,7 @@ func TestOutboxStrictNASLifecycleOrdering(t *testing.T) {
 		}
 	})
 
-	t.Run("ack_commit_materialize_failure_reports_acked_and_committed", func(t *testing.T) {
+	t.Run("ack_commit_materialize_failure_reports_exact_stage", func(t *testing.T) {
 		dir := t.TempDir()
 		ob, err := NewAccountingOutbox(dir, 16)
 		if err != nil {
@@ -463,8 +476,8 @@ func TestOutboxStrictNASLifecycleOrdering(t *testing.T) {
 			return nil
 		}
 		res := ob.TryProcessEventContext(context.Background(), ClientConfig{}, ev.ID)
-		if !res.Acked || !res.Committed || res.Pending || res.MaterializeErr == nil {
-			t.Fatalf("expected Acked=true Committed=true Pending=false MaterializeErr!=nil, got %+v", res)
+		if !res.Acked || !res.Committed || res.Pending || res.Stage != CommitStageTxnDurable || !res.Stage.IsDurable() || res.CommitErr == nil {
+			t.Fatalf("expected Acked=true Stage=txn_durable_targets_incomplete CommitErr!=nil, got %+v", res)
 		}
 		ob.saveHookFn = nil
 		re, err := NewAccountingOutbox(dir, 16)
@@ -475,4 +488,149 @@ func TestOutboxStrictNASLifecycleOrdering(t *testing.T) {
 			t.Fatalf("expected ACK durably recovered (pending=0 acked=1), got %+v", re.Status())
 		}
 	})
+
+	t.Run("ack_commit_dirsync_uncertain_and_cleanup_incomplete_stages", func(t *testing.T) {
+		// 1) dirsync failure after ACK txn rename -> CommitStageTxnRenamedUncertain (IsDurable == false).
+		dir1 := t.TempDir()
+		ob1, err := NewAccountingOutbox(dir1, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev1, err := ob1.Enqueue(AccountingEvent{ID: "off-ack-ds", StatusType: "Accounting-Off", TermCause: 6, EventTime: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ob1.SetSendFunc(func(_ ClientConfig, _ AccountingEvent) error { return nil })
+		ob1.saveHookFn = func(stage, name string) error {
+			if stage == "dirsync" && name == outboxTxnFileName {
+				return errors.New("injected dirsync fail after ACK txn rename")
+			}
+			return nil
+		}
+		res1 := ob1.TryProcessEventContext(context.Background(), ClientConfig{}, ev1.ID)
+		if !res1.Acked || res1.Stage != CommitStageTxnRenamedUncertain || !res1.Stage.WasRenamed() || res1.Stage.IsDurable() || res1.CommitErr == nil {
+			t.Fatalf("expected CommitStageTxnRenamedUncertain (durable=false), got %+v", res1)
+		}
+
+		// 2) dirsync failure after journal removal -> CommitStageTargetsDurable (IsDurable == true).
+		dir2 := t.TempDir()
+		ob2, err := NewAccountingOutbox(dir2, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev2, err := ob2.Enqueue(AccountingEvent{ID: "off-ack-rm", StatusType: "Accounting-Off", TermCause: 6, EventTime: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ob2.SetSendFunc(func(_ ClientConfig, _ AccountingEvent) error { return nil })
+		ob2.saveHookFn = func(stage, name string) error {
+			if stage == "dirsync" && name == outboxTxnFileName+":remove" {
+				return errors.New("injected dirsync fail after ACK txn remove")
+			}
+			return nil
+		}
+		res2 := ob2.TryProcessEventContext(context.Background(), ClientConfig{}, ev2.ID)
+		if !res2.Acked || res2.Stage != CommitStageTargetsDurable || !res2.Stage.IsDurable() || res2.CommitErr == nil {
+			t.Fatalf("expected CommitStageTargetsDurable (durable=true), got %+v", res2)
+		}
+	})
+
+	t.Run("strict_fifo_preserves_head_next_retry_at_backoff", func(t *testing.T) {
+		dir := t.TempDir()
+		base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		now := base
+		ob, err := NewAccountingOutbox(dir, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ob.nowFn = func() time.Time { return now }
+		onEv, err := ob.Enqueue(AccountingEvent{ID: "nas-on-bo", StatusType: "Accounting-On", EventTime: base.Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		offEv, err := ob.Enqueue(AccountingEvent{ID: "nas-off-bo", StatusType: "Accounting-Off", TermCause: 6, EventTime: base.Unix() + 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls []string
+		var failOn atomic.Bool
+		failOn.Store(true)
+		ob.SetSendFunc(func(_ ClientConfig, ev AccountingEvent) error {
+			calls = append(calls, ev.ID)
+			if ev.ID == onEv.ID && failOn.Load() {
+				return errors.New("temporary outage")
+			}
+			return nil
+		})
+		// First attempt fails Accounting-On and sets NextRetryAt in the future.
+		res1 := ob.TryProcessEventContext(context.Background(), ClientConfig{}, offEv.ID)
+		if res1.Acked || !res1.Pending || len(calls) != 1 || calls[0] != onEv.ID {
+			t.Fatalf("expected initial Accounting-On failure blocking Off, got res=%+v calls=%v", res1, calls)
+		}
+		// Immediately retrying before NextRetryAt MUST NOT send either event!
+		calls = nil
+		res2 := ob.TryProcessEventContext(context.Background(), ClientConfig{}, offEv.ID)
+		if res2.Acked || !res2.Pending || len(calls) != 0 || !strings.Contains(res2.Err.Error(), "backoff") {
+			t.Fatalf("expected head backoff preserved without sending, got res=%+v calls=%v", res2, calls)
+		}
+		// Backoff must also persist across restart.
+		re, err := NewAccountingOutbox(dir, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		re.nowFn = func() time.Time { return now }
+		re.SetSendFunc(func(_ ClientConfig, ev AccountingEvent) error {
+			calls = append(calls, ev.ID)
+			return nil
+		})
+		res3 := re.TryProcessEventContext(context.Background(), ClientConfig{}, offEv.ID)
+		if res3.Acked || !res3.Pending || len(calls) != 0 {
+			t.Fatalf("expected backoff preserved across restart without sending, got res=%+v calls=%v", res3, calls)
+		}
+		// Advance clock past NextRetryAt -> Accounting-On then Accounting-Off deliver strictly in FIFO order.
+		now = base.Add(10 * time.Second)
+		failOn.Store(false)
+		res4 := re.TryProcessEventContext(context.Background(), ClientConfig{}, offEv.ID)
+		if !res4.Acked || !res4.Committed || res4.Stage != CommitStageFinalized || res4.Pending {
+			t.Fatalf("expected finalized delivery after backoff expires, got %+v", res4)
+		}
+		if strings.Join(calls, ",") != "nas-on-bo,nas-off-bo" {
+			t.Fatalf("expected strict FIFO order after backoff expiry, got %v", calls)
+		}
+	})
+}
+
+func TestOutboxAlreadyOpenEnqueueFailsClosedAfterQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	ob, err := NewAccountingOutbox(dir, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ob.Enqueue(AccountingEvent{ID: "pre-q", SessionID: "s1", StatusType: "Start", EventTime: 1}); err != nil {
+		t.Fatal(err)
+	}
+	origRaw, err := os.ReadFile(filepath.Join(dir, outboxFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject a corrupt transaction journal into the directory while ob is already open.
+	if err := os.WriteFile(filepath.Join(dir, outboxTxnFileName), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Already-open EnqueueContext must fail closed and persist quarantine.
+	if _, stage, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "post-q", SessionID: "s2", StatusType: "Start", EventTime: 2}); err == nil || stage != CommitStageNone {
+		t.Fatalf("expected already-open EnqueueContext to fail closed, got stage=%s err=%v", stage, err)
+	}
+	// Subsequent EnqueueContext on the SAME open instance must STILL fail closed!
+	if _, stage, err := ob.EnqueueContext(context.Background(), AccountingEvent{ID: "post-q-2", SessionID: "s3", StatusType: "Start", EventTime: 3}); err == nil || stage != CommitStageNone {
+		t.Fatalf("expected subsequent EnqueueContext to stay quarantined, got stage=%s err=%v", stage, err)
+	}
+	if st := ob.Status(); !st.Quarantined || st.QuarantineReason == "" {
+		t.Fatalf("expected Status().Quarantined=true, got %+v", st)
+	}
+	// Original stale queue file must remain byte-for-byte untouched.
+	afterRaw, err := os.ReadFile(filepath.Join(dir, outboxFileName))
+	if err != nil || string(afterRaw) != string(origRaw) {
+		t.Fatalf("stale outbox file altered under quarantine: err=%v", err)
+	}
 }

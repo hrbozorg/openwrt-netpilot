@@ -721,19 +721,29 @@ func hasMultipleMatching(tokens []string, want string) bool {
 }
 
 // SyncDHCPCaptiveOption114 configures or removes RFC 8910 DHCP Option 114 (captive-portal API URL)
-// in OpenWrt /etc/config/dhcp (`dhcp.lan.dhcp_option`) with bounded command timeouts.
+// in OpenWrt /etc/config/dhcp (`dhcp.lan.dhcp_option`).
 func SyncDHCPCaptiveOption114(portalAPIURL string, enabled bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return SyncDHCPCaptiveOption114Context(ctx, portalAPIURL, enabled)
+}
+
+// SyncDHCPCaptiveOption114Context runs DHCP Option 114 synchronization under a shared Context deadline.
+func SyncDHCPCaptiveOption114Context(ctx context.Context, portalAPIURL string, enabled bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if _, err := exec.LookPath("uci"); err != nil {
 		return nil
 	}
 	runCmd := func(name string, args ...string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		return exec.CommandContext(ctx, name, args...).Output()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return exec.CommandContext(ctx, name, args...).CombinedOutput()
 	}
 	out, gErr := runCmd("uci", "-q", "get", "dhcp.lan.dhcp_option")
 	if gErr != nil && len(bytes.TrimSpace(out)) == 0 {
-		// Exit code 1 from `uci -q get` means option is absent; treat other errors carefully.
 		var ee *exec.ExitError
 		if !errors.As(gErr, &ee) || ee.ExitCode() != 1 {
 			return fmt.Errorf("uci get dhcp.lan.dhcp_option: %w", gErr)

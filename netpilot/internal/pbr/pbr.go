@@ -53,7 +53,6 @@ type appliedRoute struct {
 
 var (
 	mu            sync.Mutex
-	routeMu       sync.Mutex
 	devSlots      = map[string]int{}
 	origRPFilter  = map[string]string{}
 	appliedRoutes = map[string]appliedRoute{}
@@ -162,8 +161,8 @@ func ApplyClientRouteWithMAC(clientIP, clientMAC, outIface string, killSwitch bo
 		RemoveClientRoute(clientIP)
 		return nil
 	}
-	routeMu.Lock()
-	defer routeMu.Unlock()
+	_ = lockRouteContext(nil)
+	defer unlockRoute()
 	if _, err := exec.LookPath("nft"); err != nil {
 		return fmt.Errorf("nft not available for outgoing PBR")
 	}
@@ -265,8 +264,8 @@ func RemoveClientRoute(clientIP string) {
 	if clientIP == "" {
 		return
 	}
-	routeMu.Lock()
-	defer routeMu.Unlock()
+	_ = lockRouteContext(nil)
+	defer unlockRoute()
 	mu.Lock()
 	delete(appliedRoutes, clientIP)
 	mu.Unlock()
@@ -615,30 +614,64 @@ func deleteCommentedRules(chain, needle string) {
 	deleteCommentedRulesInTable("netpilot", chain, needle)
 }
 
-const cleanupCmdTimeout = 3 * time.Second
+var routeLockSem = make(chan struct{}, 1) // cap-1 semaphore enabling ctx-cancellable lock acquisition
 
-func runCleanupCmd(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupCmdTimeout)
-	defer cancel()
-	return exec.CommandContext(ctx, name, args...).Output()
+func lockRouteContext(ctx context.Context) error {
+	if ctx == nil {
+		routeLockSem <- struct{}{}
+		return nil
+	}
+	select {
+	case routeLockSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-func deleteCommentedRulesInTable(table, chain, needle string) []error {
-	out, err := runCleanupCmd("nft", "-a", "list", "chain", "inet", table, chain)
+func unlockRoute() {
+	<-routeLockSem
+}
+
+const defaultCleanupTimeout = 10 * time.Second
+
+func runCleanupCmdCtx(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func isNftTableAbsent(out []byte, err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	low := strings.ToLower(string(out))
+	return strings.Contains(low, "no such file or directory") || strings.Contains(low, "does not exist")
+}
+
+func deleteCommentedRulesInTableCtx(ctx context.Context, table, chain, needle string) []error {
+	out, err := runCleanupCmdCtx(ctx, "nft", "-a", "list", "chain", "inet", table, chain)
 	if err != nil {
-		return []error{fmt.Errorf("nft list chain inet %s %s: %w", table, chain, err)}
+		return []error{fmt.Errorf("nft list chain inet %s %s: %w (%s)", table, chain, err, strings.TrimSpace(string(out)))}
 	}
 	var errs []error
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.Contains(line, needle) {
 			if m := pbrHandleRe.FindStringSubmatch(line); len(m) == 2 {
-				if _, dErr := runCleanupCmd("nft", "delete", "rule", "inet", table, chain, "handle", m[1]); dErr != nil {
-					errs = append(errs, fmt.Errorf("nft delete rule inet %s %s handle %s: %w", table, chain, m[1], dErr))
+				if dOut, dErr := runCleanupCmdCtx(ctx, "nft", "delete", "rule", "inet", table, chain, "handle", m[1]); dErr != nil {
+					errs = append(errs, fmt.Errorf("nft delete rule inet %s %s handle %s: %w (%s)", table, chain, m[1], dErr, strings.TrimSpace(string(dOut))))
 				}
 			}
 		}
 	}
 	return errs
+}
+
+func deleteCommentedRulesInTable(table, chain, needle string) []error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+	defer cancel()
+	return deleteCommentedRulesInTableCtx(ctx, table, chain, needle)
 }
 
 type netPilotRule struct {
@@ -735,61 +768,118 @@ func findChainsWithMarker(tableOut, needle string) []string {
 
 // CleanupAll removes NetPilot hooks in foreign nftables tables (`fw4`, `passwall`, `passwall2`),
 // deletes NetPilot-owned `ip rule` entries and flushes their routing tables, and restores saved `rp_filter` values.
-// Every command runs with a bounded timeout, and failures are joined and returned.
 func CleanupAll() error {
-	routeMu.Lock()
-	defer routeMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+	defer cancel()
+	return CleanupAllContext(ctx)
+}
+
+// CleanupAllContext executes PBR cleanup under one shared Context deadline covering lock
+// acquisition and every subprocess. Failed rp_filter restorations remain saved for retry.
+// Missing optional passwall/passwall2 tables are ignored; genuine failures (timeouts,
+// permission errors, malformed output) and missing required utilities when state exists return errors.
+func CleanupAllContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lockRouteContext(ctx); err != nil {
+		return fmt.Errorf("pbr cleanup lock: %w", err)
+	}
+	defer unlockRoute()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	mu.Lock()
+	hasActiveRoutes := len(appliedRoutes) > 0 || pbrChainsSig != ""
+	saved := make(map[string]string, len(origRPFilter))
+	for dev, val := range origRPFilter {
+		saved[dev] = val
+	}
+	mu.Unlock()
 
 	var errs []error
-	if _, err := exec.LookPath("nft"); err == nil {
-		errs = append(errs, deleteCommentedRulesInTable("fw4", "forward", `"np_pbr_fwd"`)...)
+	if _, err := exec.LookPath("nft"); err != nil {
+		if hasActiveRoutes {
+			errs = append(errs, fmt.Errorf("nft binary unavailable while PBR hooks may remain: %w", err))
+		}
+	} else {
+		errs = append(errs, deleteCommentedRulesInTableCtx(ctx, "fw4", "forward", `"np_pbr_fwd"`)...)
 		for _, tbl := range []string{"passwall", "passwall2"} {
-			tOut, err := runCleanupCmd("nft", "list", "table", "inet", tbl)
+			if err := ctx.Err(); err != nil {
+				errs = append(errs, fmt.Errorf("pbr cleanup canceled before %s check: %w", tbl, err))
+				break
+			}
+			tOut, err := runCleanupCmdCtx(ctx, "nft", "list", "table", "inet", tbl)
 			if err != nil {
-				continue // optional passwall/passwall2 table not present
+				if isNftTableAbsent(tOut, err) {
+					continue // expected absent optional table
+				}
+				errs = append(errs, fmt.Errorf("nft list table inet %s: %w (%s)", tbl, err, strings.TrimSpace(string(tOut))))
+				continue
 			}
 			for _, ch := range findChainsWithMarker(string(tOut), `"np_pbr_bypass_pw"`) {
-				errs = append(errs, deleteCommentedRulesInTable(tbl, ch, `"np_pbr_bypass_pw"`)...)
+				errs = append(errs, deleteCommentedRulesInTableCtx(ctx, tbl, ch, `"np_pbr_bypass_pw"`)...)
 			}
 		}
 	}
 
-	if _, err := exec.LookPath("ip"); err == nil {
-		if rulesOut, err := runCleanupCmd("ip", "rule", "show"); err != nil {
-			errs = append(errs, fmt.Errorf("ip rule show: %w", err))
+	if _, err := exec.LookPath("ip"); err != nil {
+		if hasActiveRoutes {
+			errs = append(errs, fmt.Errorf("ip binary unavailable while PBR rules/tables may remain: %w", err))
+		}
+	} else if err := ctx.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("pbr cleanup canceled before ip rule check: %w", err))
+	} else if rulesOut, err := runCleanupCmdCtx(ctx, "ip", "rule", "show"); err != nil {
+		errs = append(errs, fmt.Errorf("ip rule show: %w (%s)", err, strings.TrimSpace(string(rulesOut))))
+	} else {
+		flushed := map[string]bool{}
+		for _, r := range parseNetPilotRules(string(rulesOut)) {
+			if dOut, dErr := runCleanupCmdCtx(ctx, "ip", "rule", "del", "fwmark", r.Fwmark, "table", r.Table); dErr != nil {
+				errs = append(errs, fmt.Errorf("ip rule del fwmark %s table %s: %w (%s)", r.Fwmark, r.Table, dErr, strings.TrimSpace(string(dOut))))
+			}
+			if !flushed[r.Table] {
+				flushed[r.Table] = true
+				if fOut, fErr := runCleanupCmdCtx(ctx, "ip", "route", "flush", "table", r.Table); fErr != nil {
+					errs = append(errs, fmt.Errorf("ip route flush table %s: %w (%s)", r.Table, fErr, strings.TrimSpace(string(fOut))))
+				}
+			}
+		}
+	}
+
+	restoredDevs := make([]string, 0, len(saved))
+	if len(saved) > 0 {
+		if _, err := exec.LookPath("sysctl"); err != nil {
+			errs = append(errs, fmt.Errorf("sysctl binary unavailable while %d rp_filter value(s) await restore: %w", len(saved), err))
 		} else {
-			flushed := map[string]bool{}
-			for _, r := range parseNetPilotRules(string(rulesOut)) {
-				if _, dErr := runCleanupCmd("ip", "rule", "del", "fwmark", r.Fwmark, "table", r.Table); dErr != nil {
-					errs = append(errs, fmt.Errorf("ip rule del fwmark %s table %s: %w", r.Fwmark, r.Table, dErr))
+			for dev, val := range saved {
+				if err := ctx.Err(); err != nil {
+					errs = append(errs, fmt.Errorf("sysctl restore rp_filter %s canceled: %w", dev, err))
+					continue
 				}
-				if !flushed[r.Table] {
-					flushed[r.Table] = true
-					if _, fErr := runCleanupCmd("ip", "route", "flush", "table", r.Table); fErr != nil {
-						errs = append(errs, fmt.Errorf("ip route flush table %s: %w", r.Table, fErr))
-					}
+				if sOut, sErr := runCleanupCmdCtx(ctx, "sysctl", "-w", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", dev, val)); sErr != nil {
+					errs = append(errs, fmt.Errorf("sysctl restore rp_filter %s: %w (%s)", dev, sErr, strings.TrimSpace(string(sOut))))
+					continue
 				}
+				restoredDevs = append(restoredDevs, dev)
 			}
 		}
 	}
 
 	mu.Lock()
-	saved := make(map[string]string, len(origRPFilter))
-	for dev, val := range origRPFilter {
-		saved[dev] = val
+	// Remove ONLY successfully restored rp_filter entries so failed restorations remain retryable.
+	for _, dev := range restoredDevs {
+		delete(origRPFilter, dev)
 	}
-	origRPFilter = map[string]string{}
-	devSlots = map[string]int{}
-	appliedRoutes = map[string]appliedRoute{}
-	pbrChainsSig = ""
-	nextSlot = 1
+	if len(errs) == 0 {
+		devSlots = map[string]int{}
+		appliedRoutes = map[string]appliedRoute{}
+		pbrChainsSig = ""
+		nextSlot = 1
+	}
 	mu.Unlock()
 
-	for dev, val := range saved {
-		if _, sErr := runCleanupCmd("sysctl", "-w", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", dev, val)); sErr != nil {
-			errs = append(errs, fmt.Errorf("sysctl restore rp_filter %s: %w", dev, sErr))
-		}
-	}
 	return errors.Join(errs...)
 }
 

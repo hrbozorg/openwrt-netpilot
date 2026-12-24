@@ -506,7 +506,10 @@ type AccountingOffStatus string
 const (
 	AcctOffDisabled                    AccountingOffStatus = "disabled"
 	AcctOffDelivered                   AccountingOffStatus = "delivered"
+	AcctOffDeliveredCleanupIncomplete  AccountingOffStatus = "delivered_cleanup_incomplete"
 	AcctOffDeliveredPendingMaterialize AccountingOffStatus = "delivered_pending_materialize"
+	AcctOffDeliveredCommitUncertain    AccountingOffStatus = "delivered_commit_uncertain"
+	AcctOffCommitUncertain             AccountingOffStatus = "commit_uncertain"
 	AcctOffPersistedPendingDelivery    AccountingOffStatus = "persisted_pending_delivery"
 	AcctOffPersistFailed               AccountingOffStatus = "persist_failed"
 )
@@ -547,7 +550,16 @@ func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, time
 
 	cfg := s.radiusClientConfig()
 	ob := s.ensureOutbox()
-	nasIP, _ := cfg.EffectiveNASIP(true)
+	var nasIP string
+	if ip4, ipErr := radius.ResolveNASIPv4StrictContext(ctx, cfg.EffectiveAcctServer(), cfg.AcctPort, cfg.NASIP); ipErr == nil {
+		nasIP = ip4.String()
+	}
+	if err := ctx.Err(); err != nil {
+		detail := fmt.Sprintf("%s aborted before enqueue (shared deadline expired during NAS-IP resolution): %v", statusType, err)
+		s.recordEvent("error", "radius", detail)
+		log.Printf("netpilot radius acct: ERROR %s", detail)
+		return AccountingOffReport{Status: AcctOffPersistFailed, Detail: detail, Err: err}
+	}
 	now := time.Now().UTC()
 
 	var evID string
@@ -592,8 +604,8 @@ func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, time
 	if statusType != "Accounting-Off" {
 		_ = s.flushDeferredAccounting(ob)
 	}
-	saved, enqCommitted, enqErr := ob.EnqueueContext(ctx, ev)
-	if !enqCommitted {
+	saved, enqStage, enqErr := ob.EnqueueContext(ctx, ev)
+	if !enqStage.WasRenamed() {
 		if statusType == "Accounting-Off" {
 			detail := fmt.Sprintf("Accounting-Off (id=%s) NOT durably stored: %v", evID, enqErr)
 			s.recordEvent("error", "radius", detail)
@@ -613,34 +625,42 @@ func (s *Server) EmitAccountingOnOffReport(statusType string, cause uint32, time
 	if targetID == "" {
 		targetID = evID
 	}
-	if enqErr != nil {
-		// Journal commit ALREADY succeeded — never misclassify as persist_failed!
+	if enqStage == radius.CommitStageTxnRenamedUncertain {
+		detail := fmt.Sprintf("%s (id=%s) journal renamed but dir fsync failed (durability uncertain): %v", statusType, targetID, enqErr)
+		s.recordEvent("warn", "radius", detail)
+		log.Printf("netpilot radius acct: WARN %s", detail)
+		return AccountingOffReport{Status: AcctOffCommitUncertain, EventID: targetID, Detail: detail, Err: enqErr}
+	}
+	if enqStage == radius.CommitStageTxnDurable {
+		// Journal + dir entry are durable; targets not yet materialized.
 		detail := fmt.Sprintf("%s (id=%s) durably journaled, pending delivery (materialization incomplete: %v)", statusType, targetID, enqErr)
 		s.recordEvent("warn", "radius", detail)
 		log.Printf("netpilot radius acct: WARN %s", detail)
-		return AccountingOffReport{
-			Status:  AcctOffPersistedPendingDelivery,
-			EventID: targetID,
-			Detail:  detail,
-			Err:     enqErr,
-		}
+		return AccountingOffReport{Status: AcctOffPersistedPendingDelivery, EventID: targetID, Detail: detail, Err: enqErr}
 	}
 
 	// Deliver in strict _nas_ FIFO order under the remaining shared ctx deadline.
 	res := ob.TryProcessEventContext(ctx, cfg, targetID)
-	if res.Acked && res.Committed {
-		if res.MaterializeErr != nil {
-			detail := fmt.Sprintf("%s (id=%s) acknowledged by server and ACK journaled, but target-file materialization incomplete: %v", statusType, targetID, res.MaterializeErr)
+	if res.Acked {
+		switch res.Stage {
+		case radius.CommitStageFinalized:
+			return AccountingOffReport{Status: AcctOffDelivered, EventID: targetID, Detail: statusType + " acknowledged by server"}
+		case radius.CommitStageTargetsDurable:
+			detail := fmt.Sprintf("%s (id=%s) acknowledged by server and target files durable, but journal cleanup incomplete: %v", statusType, targetID, res.CommitErr)
 			s.recordEvent("warn", "radius", detail)
 			log.Printf("netpilot radius acct: WARN %s", detail)
-			return AccountingOffReport{
-				Status:  AcctOffDeliveredPendingMaterialize,
-				EventID: targetID,
-				Detail:  detail,
-				Err:     res.MaterializeErr,
-			}
+			return AccountingOffReport{Status: AcctOffDeliveredCleanupIncomplete, EventID: targetID, Detail: detail, Err: res.CommitErr}
+		case radius.CommitStageTxnDurable:
+			detail := fmt.Sprintf("%s (id=%s) acknowledged by server and ACK journaled, but target-file materialization incomplete: %v", statusType, targetID, res.CommitErr)
+			s.recordEvent("warn", "radius", detail)
+			log.Printf("netpilot radius acct: WARN %s", detail)
+			return AccountingOffReport{Status: AcctOffDeliveredPendingMaterialize, EventID: targetID, Detail: detail, Err: res.CommitErr}
+		case radius.CommitStageTxnRenamedUncertain:
+			detail := fmt.Sprintf("%s (id=%s) acknowledged by server and ACK journal renamed, but dir fsync failed (ACK durability uncertain): %v", statusType, targetID, res.CommitErr)
+			s.recordEvent("warn", "radius", detail)
+			log.Printf("netpilot radius acct: WARN %s", detail)
+			return AccountingOffReport{Status: AcctOffDeliveredCommitUncertain, EventID: targetID, Detail: detail, Err: res.CommitErr}
 		}
-		return AccountingOffReport{Status: AcctOffDelivered, EventID: targetID, Detail: statusType + " acknowledged by server"}
 	}
 	sendErr := res.Err
 	if sendErr == nil {
@@ -994,6 +1014,19 @@ func (s *Server) handleRadiusOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := ob.Status()
+	if st.Quarantined {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"available":         false,
+			"quarantined":       true,
+			"quarantine_reason": st.QuarantineReason,
+			"error":             "accounting outbox quarantined",
+			"last_error":        st.LastError,
+			"deferred_count":    deferred,
+			"deferred_dropped":  dropped,
+			"pending_count":     st.PendingCount,
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, struct {
 		radius.OutboxStatus
 		Available       bool   `json:"available"`

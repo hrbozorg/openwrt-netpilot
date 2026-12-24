@@ -445,6 +445,10 @@ func WithDirLockContext(ctx context.Context, dir, lockName string, fn func() err
 		}
 	}
 	defer func() { _ = unlockFile(lf) }()
+	// Re-check context immediately after acquiring locks so expired callers never start new work.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return fn()
 }
 
