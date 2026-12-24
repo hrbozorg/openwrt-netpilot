@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -367,44 +368,102 @@ func (s *Store) maybeFlushTelemetryLocked() {
 
 var dirLockMuMap sync.Map
 
-func dirLockMutex(lockPath string) *sync.Mutex {
+type dirLock struct {
+	sem chan struct{} // buffered cap 1: supports ctx-cancellable acquire without goroutine leaks
+}
+
+func dirLockMutex(lockPath string) *dirLock {
 	key := filepath.Clean(lockPath)
 	if abs, err := filepath.Abs(key); err == nil {
 		key = abs
 	}
-	v, _ := dirLockMuMap.LoadOrStore(key, &sync.Mutex{})
-	return v.(*sync.Mutex)
+	if v, ok := dirLockMuMap.Load(key); ok {
+		return v.(*dirLock)
+	}
+	dl := &dirLock{sem: make(chan struct{}, 1)}
+	v, _ := dirLockMuMap.LoadOrStore(key, dl)
+	return v.(*dirLock)
 }
 
 // WithDirLock runs fn while holding an in-process mutex and cross-process advisory file lock inside dir.
 func WithDirLock(dir, lockName string, fn func() error) error {
+	return WithDirLockContext(context.Background(), dir, lockName, fn)
+}
+
+// WithDirLockContext runs fn while holding both the in-process directory lock and (on Unix)
+// a cross-process flock advisory lock, honoring ctx cancellation/deadlines during acquisition.
+// Lock acquisition errors are never silently ignored.
+func WithDirLockContext(ctx context.Context, dir, lockName string, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	lockPath := filepath.Join(dir, lockName)
-	mu := dirLockMutex(lockPath)
-	mu.Lock()
-	defer mu.Unlock()
+	dl := dirLockMutex(lockPath)
+
+	select {
+	case dl.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-dl.sem }()
+
 	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer lf.Close()
-	_ = lockFile(lf)
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && ctx.Done() == nil {
+		if err := lockFile(lf); err != nil {
+			return fmt.Errorf("acquire flock %s: %w", lockPath, err)
+		}
+	} else {
+		for {
+			locked, lErr := tryLockFile(lf)
+			if lErr != nil {
+				return fmt.Errorf("acquire flock %s: %w", lockPath, lErr)
+			}
+			if locked {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+	}
 	defer func() { _ = unlockFile(lf) }()
+	// Re-check context immediately after acquiring locks so expired callers never start new work.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return fn()
 }
 
 func (s *Store) withFileLock(fn func() error) error {
-	mu := dirLockMutex(s.lockPath)
-	mu.Lock()
-	defer mu.Unlock()
+	dl := dirLockMutex(s.lockPath)
+	dl.sem <- struct{}{}
+	defer func() { <-dl.sem }()
 	lf, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer lf.Close()
-	_ = lockFile(lf)
+	if err := lockFile(lf); err != nil {
+		return fmt.Errorf("acquire flock %s: %w", s.lockPath, err)
+	}
 	defer func() { _ = unlockFile(lf) }()
 	return fn()
 }

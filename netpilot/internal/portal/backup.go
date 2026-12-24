@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,22 +13,26 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"netpilot/internal/db"
 )
 
 const maxBackupUploadBytes = 16 * 1024 * 1024
 
 var allowedStoreFiles = map[string]os.FileMode{
-	"config.json":            0600,
-	"users.json":             0600,
-	"devices.json":           0600,
-	"sessions.json":          0600,
-	"walled_garden.json":     0644,
-	"profiles.json":          0644,
-	"vouchers.json":          0600,
-	"mac_cookies.json":       0600,
-	"zones.json":             0644,
-	"accounting-outbox.json": 0600,
-	"accounting-state.json":  0600,
+	"config.json":                    0600,
+	"users.json":                     0600,
+	"devices.json":                   0600,
+	"sessions.json":                  0600,
+	"walled_garden.json":             0644,
+	"profiles.json":                  0644,
+	"vouchers.json":                  0600,
+	"mac_cookies.json":               0600,
+	"zones.json":                     0644,
+	"accounting-outbox.json":         0600,
+	"accounting-state.json":          0600,
+	"accounting-txn.json":            0600,
+	"accounting-txn.quarantine.json": 0600,
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -45,11 +50,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	tw := tar.NewWriter(gw)
 	now := time.Now().UTC()
 	written := 0
-	for name, mode := range allowedStoreFiles {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			continue
-		}
+	writeTarFile := func(name string, mode os.FileMode, b []byte) error {
 		hdr := &tar.Header{
 			Name:    name,
 			Mode:    int64(mode),
@@ -57,18 +58,81 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 			ModTime: now,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
-			_ = tw.Close()
-			_ = gw.Close()
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
+			return err
 		}
 		if _, err := tw.Write(b); err != nil {
+			return err
+		}
+		written++
+		return nil
+	}
+
+	outboxFiles := []string{"accounting-txn.quarantine.json", "accounting-txn.json", "accounting-outbox.json", "accounting-state.json"}
+	isOutboxFile := func(name string) bool {
+		for _, n := range outboxFiles {
+			if name == n {
+				return true
+			}
+		}
+		return false
+	}
+
+	for name, mode := range allowedStoreFiles {
+		if isOutboxFile(name) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		if err := writeTarFile(name, mode, b); err != nil {
 			_ = tw.Close()
 			_ = gw.Close()
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		written++
+	}
+
+	// Capture accounting journal, queue, and state together under the Outbox directory lock
+	// so backups never contain mismatched transaction generations.
+	acctSnapshot := map[string][]byte{}
+	if err := db.WithDirLock(dir, ".accounting-outbox.lock", func() error {
+		for _, name := range outboxFiles {
+			b, rErr := os.ReadFile(filepath.Join(dir, name))
+			if rErr != nil {
+				if errors.Is(rErr, os.ErrNotExist) {
+					continue
+				}
+				return rErr
+			}
+			acctSnapshot[name] = b
+		}
+		return nil
+	}); err != nil {
+		_ = tw.Close()
+		_ = gw.Close()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "snapshot accounting outbox failed: " + err.Error()})
+		return
+	}
+	if _, quarantined := acctSnapshot["accounting-txn.quarantine.json"]; quarantined {
+		_ = tw.Close()
+		_ = gw.Close()
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "accounting outbox is quarantined due to a corrupt or invalid transaction journal; refusing to export stale queue/state as a healthy backup",
+		})
+		return
+	}
+	for _, name := range outboxFiles {
+		b, ok := acctSnapshot[name]
+		if !ok {
+			continue
+		}
+		if err := writeTarFile(name, allowedStoreFiles[name], b); err != nil {
+			_ = tw.Close()
+			_ = gw.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	_ = tw.Close()
 	_ = gw.Close()

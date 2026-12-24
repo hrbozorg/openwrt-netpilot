@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -69,7 +70,16 @@ type Server struct {
 	loginLimiter         loginLimiter
 	challenges           challengeStore
 	events               eventLog
-	outboxWG             sync.WaitGroup
+	outboxLifeMu         sync.Mutex
+	deferredFlushMu      sync.Mutex
+	outboxIdle           *sync.Cond
+	outboxActive         int
+	outboxDraining       bool
+	outboxInitErr        string
+	deferredAcct         []radius.AccountingEvent
+	deferredDropped      int64
+	acctOffEventID       string
+	deferredEnqueueFn    func(*radius.AccountingOutbox, radius.AccountingEvent) (bool, error)
 }
 
 func NewServer(store *db.Store, ifaces []string, secret, certDir string) *Server {
@@ -1595,19 +1605,84 @@ func (s *Server) isDisabled() bool {
 	return v
 }
 
+// DefaultNetworkCleanupTimeout is the aggregate shared Context deadline for the entire
+// network cleanup stage across PBR, tc/nft/iptables, and DHCP Option 114.
+const DefaultNetworkCleanupTimeout = 10 * time.Second
+
 // CleanupNetworking removes all NetPilot firewall chains/tables, foreign table hooks,
 // PBR ip rules/tables, NetPilot tc qdiscs, and DHCP Option 114 without needing SQLite.
-func CleanupNetworking(ifaces []string) {
-	pbr.CleanupAll()
-	tc.CleanupAll(ifaces)
-	_ = uci.SyncDHCPCaptiveOption114("", false)
+func CleanupNetworking(ifaces []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultNetworkCleanupTimeout)
+	defer cancel()
+	return CleanupNetworkingContext(ctx, ifaces)
+}
+
+// CleanupNetworkingContext runs the complete network cleanup stage under ONE shared Context
+// deadline, running independent subsystems best-effort and aggregating all errors.
+func CleanupNetworkingContext(ctx context.Context, ifaces []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var errs []error
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("network cleanup canceled before start: %w", err)
+	}
+	if err := pbr.CleanupAllContext(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("pbr cleanup: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("tc/nft cleanup skipped (deadline exceeded): %w", err))
+	} else if err := tc.CleanupAllContext(ctx, ifaces); err != nil {
+		errs = append(errs, fmt.Errorf("tc/nft cleanup: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("dhcp option114 cleanup skipped (deadline exceeded): %w", err))
+	} else if err := uci.SyncDHCPCaptiveOption114ContextRequired(ctx, "", false, true); err != nil {
+		errs = append(errs, fmt.Errorf("dhcp option114 cleanup: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func lockRWMutexWriteContext(ctx context.Context, mu *sync.RWMutex) error {
+	if ctx == nil {
+		mu.Lock()
+		return nil
+	}
+	for {
+		if mu.TryLock() {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		t := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+	}
 }
 
 // CleanupNetworking stops enforcement races and restores router networking to its pre-NetPilot state.
-func (s *Server) CleanupNetworking() {
-	s.cleanupMu.Lock()
+func (s *Server) CleanupNetworking() error {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultNetworkCleanupTimeout)
+	defer cancel()
+	return s.CleanupNetworkingContext(ctx)
+}
+
+// CleanupNetworkingContext acquires cleanupMu within ctx and runs the full cleanup stage
+// under that single shared Context deadline.
+func (s *Server) CleanupNetworkingContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lockRWMutexWriteContext(ctx, &s.cleanupMu); err != nil {
+		return fmt.Errorf("network cleanup lock timeout: %w", err)
+	}
 	defer s.cleanupMu.Unlock()
-	CleanupNetworking(s.effectiveIfaces())
+	return CleanupNetworkingContext(ctx, s.effectiveIfaces())
 }
 
 func (s *Server) StartEnforcer(interval time.Duration) {
@@ -1642,6 +1717,12 @@ func (s *Server) StartEnforcerCtx(ctx context.Context, interval time.Duration) {
 
 // StopEnforcer cancels the background enforcement loop and waits for any active tick to exit.
 func (s *Server) StopEnforcer() {
+	_ = s.StopEnforcerWithTimeout(0)
+}
+
+// StopEnforcerWithTimeout cancels the background enforcement loop and waits up to timeout
+// for any active tick to exit. If timeout <= 0, it waits indefinitely.
+func (s *Server) StopEnforcerWithTimeout(timeout time.Duration) error {
 	s.mu.Lock()
 	cancel := s.enforcerCancel
 	s.enforcerCancel = nil
@@ -1649,7 +1730,23 @@ func (s *Server) StopEnforcer() {
 	if cancel != nil {
 		cancel()
 	}
-	s.enforcerWG.Wait()
+	if timeout <= 0 {
+		s.enforcerWG.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.enforcerWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("timed out after %s waiting for active enforcer tick", timeout)
+	}
 }
 
 func (s *Server) clearDeviceEnforcement() {

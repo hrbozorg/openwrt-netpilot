@@ -1,6 +1,7 @@
 package radius
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
@@ -354,15 +355,58 @@ func verifyResponse(resp []byte, expectedID byte, reqAuth [16]byte, secret strin
 }
 
 func sendUDP(addr string, pkt []byte, timeout time.Duration, retries int) ([]byte, error) {
-	conn, err := net.DialTimeout("udp", addr, timeout)
+	return sendUDPContext(context.Background(), addr, pkt, timeout, retries)
+}
+
+// sendUDPContext sends pkt over UDP within both a shared ctx deadline (covering DNS lookup
+// and ALL attempts combined) and a per-attempt timeout cap. maxAttempts is always >= 1.
+func sendUDPContext(ctx context.Context, addr string, pkt []byte, perAttemptTimeout time.Duration, maxAttempts int) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if perAttemptTimeout <= 0 {
+		perAttemptTimeout = 2 * time.Second
+	}
+	dialCtx := ctx
+	var dialCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		dialCtx, dialCancel = context.WithTimeout(ctx, perAttemptTimeout)
+		defer dialCancel()
+	}
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(dialCtx, "udp", addr)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+
+	ctxDeadline, hasCtxDeadline := ctx.Deadline()
 	buf := make([]byte, 4096)
 	var lastErr error
-	for attempt := 0; attempt < retries; attempt++ {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			break
+		}
+		dl := time.Now().Add(perAttemptTimeout)
+		if hasCtxDeadline && ctxDeadline.Before(dl) {
+			dl = ctxDeadline
+		}
+		if !time.Now().Before(dl) {
+			if lastErr == nil {
+				lastErr = context.DeadlineExceeded
+			}
+			break
+		}
+		_ = conn.SetDeadline(dl)
 		if _, err := conn.Write(pkt); err != nil {
 			lastErr = err
 			continue
@@ -550,6 +594,11 @@ func isLoopbackHost(host string) bool {
 // chosen for the target RADIUS server. It returns 127.0.0.1 ONLY for loopback servers; for remote
 // servers with no valid IPv4 identity it returns an error instead of misreporting 127.0.0.1.
 func ResolveNASIPv4Strict(server string, port int, override string) (net.IP, error) {
+	return ResolveNASIPv4StrictContext(context.Background(), server, port, override)
+}
+
+// ResolveNASIPv4StrictContext is the deadline/cancellation-aware form of ResolveNASIPv4Strict.
+func ResolveNASIPv4StrictContext(ctx context.Context, server string, port int, override string) (net.IP, error) {
 	ov := strings.TrimSpace(override)
 	if ov != "" {
 		ip4 := net.ParseIP(ov).To4()
@@ -558,7 +607,16 @@ func ResolveNASIPv4Strict(server string, port int, override string) (net.IP, err
 		}
 		return ip4, nil
 	}
-	if conn, err := net.DialTimeout("udp", net.JoinHostPort(server, strconv.Itoa(port)), 500*time.Millisecond); err == nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var dialer net.Dialer
+	if conn, err := dialer.DialContext(dialCtx, "udp", net.JoinHostPort(server, strconv.Itoa(port))); err == nil {
 		defer conn.Close()
 		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 			if ip4 := ua.IP.To4(); ip4 != nil {
@@ -674,6 +732,27 @@ func SendAccountingPacketWithCause(cfg ClientConfig, statusType, username, sessi
 // SendAccountingEvent sends a single RFC 2866 Accounting-Request (Start, Interim-Update, Stop,
 // Accounting-On, or Accounting-Off) and validates the Accounting-Response Authenticator.
 func SendAccountingEvent(cfg ClientConfig, ev AccountingEvent) error {
+	return sendAccountingEventCtx(context.Background(), cfg, ev, 0)
+}
+
+// SendAccountingEventContext sends an RFC 2866 Accounting-Request bounded by ctx across
+// NAS-IP resolution, DNS lookup, and all UDP attempts. When singleAttempt is true,
+// strictly one UDP attempt is performed (never rewritten to default retries by normalize()).
+func SendAccountingEventContext(ctx context.Context, cfg ClientConfig, ev AccountingEvent, singleAttempt bool) error {
+	maxAttempts := 0
+	if singleAttempt {
+		maxAttempts = 1
+	}
+	return sendAccountingEventCtx(ctx, cfg, ev, maxAttempts)
+}
+
+func sendAccountingEventCtx(ctx context.Context, cfg ClientConfig, ev AccountingEvent, maxAttemptsOverride int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cfg.normalize()
 	if cfg.Secret == "" {
 		return errors.New("radius shared secret is required")
@@ -687,7 +766,7 @@ func SendAccountingEvent(cfg ClientConfig, ev AccountingEvent) error {
 	if nasIPOverride == "" {
 		nasIPOverride = cfg.NASIP
 	}
-	nasIP, err := ResolveNASIPv4Strict(acctServer, cfg.AcctPort, nasIPOverride)
+	nasIP, err := ResolveNASIPv4StrictContext(ctx, acctServer, cfg.AcctPort, nasIPOverride)
 	if err != nil {
 		return err
 	}
@@ -778,7 +857,11 @@ func SendAccountingEvent(cfg ClientConfig, ev AccountingEvent) error {
 	var reqAuth [16]byte
 	copy(reqAuth[:], pkt[4:20])
 	addr := net.JoinHostPort(acctServer, strconv.Itoa(cfg.AcctPort))
-	resp, err := sendUDP(addr, pkt, cfg.Timeout, cfg.Retries)
+	attempts := cfg.Retries
+	if maxAttemptsOverride > 0 {
+		attempts = maxAttemptsOverride
+	}
+	resp, err := sendUDPContext(ctx, addr, pkt, cfg.Timeout, attempts)
 	if err != nil {
 		return err
 	}

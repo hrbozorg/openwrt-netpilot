@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -57,7 +62,7 @@ type WizardPlan struct {
 type JournalEntry struct {
 	Step       string `json:"step"`
 	Target     string `json:"target"`
-	Status     string `json:"status"` // ok, failed, rolled_back, rollback_failed, irreversible
+	Status     string `json:"status"` // ok, failed, partial, unknown, skipped, rolled_back, rollback_failed, irreversible
 	Detail     string `json:"detail,omitempty"`
 	Reversible bool   `json:"reversible"`
 }
@@ -108,11 +113,16 @@ type WizardReport struct {
 	ValidationOK      bool           `json:"validation_ok"`
 	ValidationSkipped bool           `json:"validation_skipped"`
 	ValidationStatus  string         `json:"validation_status,omitempty"` // passed, failed, skipped
+	PackageStatus     string         `json:"package_status,omitempty"`    // not_needed, ok, partial, failed_no_observed_changes, unknown
+	SQLInitStatus     string         `json:"sql_init_status,omitempty"`   // ok, partial
+	SQLUsersStatus    string         `json:"sql_users_status,omitempty"`  // ok, confirmed_rollback, confirmed_no_writes, partial, unknown
+	SQLStatus         string         `json:"sql_status,omitempty"`        // conservative aggregate; never implies schema rollback when SQLInit ran
 	ServiceReady      bool           `json:"service_ready"`
 	FilesRolledBack   bool           `json:"files_rolled_back"`
 	FullRollback      bool           `json:"full_rollback"`
 	RolledBack        bool           `json:"rolled_back"` // true ONLY when FullRollback is true
 	IrreversibleOps   []string       `json:"irreversible_ops,omitempty"`
+	UncertainOps      []string       `json:"uncertain_ops,omitempty"`
 	BackupDir         string         `json:"backup_dir,omitempty"`
 	Dependencies      []BridgeDep    `json:"dependencies"`
 	Plan              *WizardPlan    `json:"plan,omitempty"`
@@ -122,10 +132,32 @@ type WizardReport struct {
 }
 
 type fileBackup struct {
-	origPath   string
-	backupPath string
-	existed    bool
-	perm       os.FileMode
+	origPath     string
+	backupPath   string
+	existed      bool
+	preserveOnly bool
+	isSymlink    bool
+	linkTarget   string
+	resolvedPath string
+	perm         os.FileMode
+	meta         fileMeta
+}
+
+type fileObjectState struct {
+	exists       bool
+	isSymlink    bool
+	linkTarget   string
+	resolvedPath string
+	data         []byte
+	meta         fileMeta
+}
+
+type sqlImportResult struct {
+	Imported int
+	Skipped  int
+	Outcome  string // ok, confirmed_rollback, confirmed_no_writes, partial, unknown
+	Engine   string
+	Err      error
 }
 
 const (
@@ -292,25 +324,76 @@ func sanitizeRadiusValue(s string) string {
 	return s
 }
 
-func readFileIfExists(path string) ([]byte, bool, os.FileMode, error) {
-	fi, err := os.Stat(path)
+func readTargetWithMeta(path string) (fileObjectState, error) {
+	var obj fileObjectState
+	lfi, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, 0, nil
+			return obj, nil
 		}
-		return nil, false, 0, err
+		return obj, err
 	}
-	if fi.IsDir() {
-		return nil, true, fi.Mode().Perm(), fmt.Errorf("%s is a directory, expected regular file", path)
+	obj.exists = true
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		obj.isSymlink = true
+		linkTarget, rErr := os.Readlink(path)
+		if rErr != nil {
+			return obj, fmt.Errorf("readlink %s: %w", path, rErr)
+		}
+		obj.linkTarget = linkTarget
+		resolved, eErr := filepath.EvalSymlinks(path)
+		if eErr != nil {
+			return obj, fmt.Errorf("resolve symlink %s -> %s: %w (refusing to overwrite dangling or ambiguous symlink)", path, linkTarget, eErr)
+		}
+		obj.resolvedPath = resolved
+		tfi, sErr := os.Stat(resolved)
+		if sErr != nil {
+			return obj, fmt.Errorf("stat symlink target %s (from %s): %w", resolved, path, sErr)
+		}
+		if tfi.IsDir() {
+			return obj, fmt.Errorf("symlink %s resolves to directory %s, expected regular file", path, resolved)
+		}
+		data, dErr := os.ReadFile(resolved)
+		if dErr != nil {
+			return obj, dErr
+		}
+		meta, mErr := captureFileMeta(resolved, tfi)
+		if mErr != nil {
+			return obj, mErr
+		}
+		obj.data = data
+		obj.meta = meta
+		return obj, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, true, fi.Mode().Perm(), err
+	if lfi.IsDir() {
+		return obj, fmt.Errorf("%s is a directory, expected regular file", path)
 	}
-	return data, true, fi.Mode().Perm(), nil
+	if !lfi.Mode().IsRegular() {
+		return obj, fmt.Errorf("%s is not a regular file (mode=%s)", path, lfi.Mode())
+	}
+	obj.resolvedPath = path
+	data, dErr := os.ReadFile(path)
+	if dErr != nil {
+		return obj, dErr
+	}
+	meta, mErr := captureFileMeta(path, lfi)
+	if mErr != nil {
+		return obj, mErr
+	}
+	obj.data = data
+	obj.meta = meta
+	return obj, nil
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+func readFileIfExists(path string) ([]byte, bool, os.FileMode, error) {
+	obj, err := readTargetWithMeta(path)
+	if err != nil {
+		return nil, obj.exists, fullPermMode(obj.meta.Mode), err
+	}
+	return obj.data, obj.exists, fullPermMode(obj.meta.Mode), nil
+}
+
+func atomicWriteFileMeta(path string, data []byte, meta fileMeta) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -330,10 +413,6 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
@@ -341,11 +420,47 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	if err := applyFileMeta(tmpName, meta); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
 	ok = true
 	return nil
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileMeta(path, data, fileMeta{Mode: fullPermMode(perm)})
+}
+
+func atomicWriteSymlink(path, linkTarget string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(dir, fmt.Sprintf(".%s.symlink.%d", filepath.Base(path), time.Now().UTC().UnixNano()))
+	if err := os.Symlink(linkTarget, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func writeObjectContent(obj fileObjectState, defaultPath string, data []byte, defaultPerm os.FileMode) error {
+	if obj.exists {
+		meta := obj.meta
+		// Always write to the resolved target so symlinks are NEVER replaced with regular files.
+		target := obj.resolvedPath
+		if target == "" {
+			target = defaultPath
+		}
+		return atomicWriteFileMeta(target, data, meta)
+	}
+	return atomicWriteFileMeta(defaultPath, data, fileMeta{Mode: fullPermMode(defaultPerm)})
 }
 
 func upsertManagedBlock(existing, block string, prepend bool) string {
@@ -403,45 +518,41 @@ func hasActiveLocalhostClient(cfg string) bool {
 }
 
 // EnsureSQLDictionary idempotently appends RFC 4818 Delegated-IPv6-Prefix to <baseDir>/dictionary.
-// Treats ONLY os.ErrNotExist as missing; permission/I/O errors abort without overwriting.
+// Treats ONLY os.ErrNotExist as missing; permission/I/O/symlink errors abort without overwriting.
+// Preserves target ownership, full mode bits, xattrs/ACLs, and symlinks.
 func EnsureSQLDictionary(baseDir string) error {
 	dictPath := filepath.Join(baseDir, "dictionary")
-	dictBytes, exists, perm, err := readFileIfExists(dictPath)
+	dictObj, err := readTargetWithMeta(dictPath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", dictPath, err)
 	}
-	if !exists {
-		perm = 0644
-	}
-	if strings.Contains(string(dictBytes), "Delegated-IPv6-Prefix") {
+	if strings.Contains(string(dictObj.data), "Delegated-IPv6-Prefix") {
 		return nil
 	}
 	entry := "\n# RFC 4818 (omitted by OpenWrt freeradius3-common; required by stock SQL queries.conf)\nATTRIBUTE\tDelegated-IPv6-Prefix\t123\tipv6prefix\n"
-	return atomicWriteFile(dictPath, append(dictBytes, []byte(entry)...), perm)
+	return writeObjectContent(dictObj, dictPath, append(dictObj.data, []byte(entry)...), 0644)
 }
 
 // EnsureChilliSpotDictionary idempotently appends ChilliSpot VSAs (incl. Gigawords) to <baseDir>/dictionary.
-// Treats ONLY os.ErrNotExist as missing; permission/I/O errors abort without overwriting.
+// Treats ONLY os.ErrNotExist as missing; permission/I/O/symlink errors abort without overwriting.
+// Preserves target ownership, full mode bits, xattrs/ACLs, and symlinks.
 func EnsureChilliSpotDictionary(baseDir string) error {
 	dictPath := filepath.Join(baseDir, "dictionary")
-	dictBytes, exists, perm, err := readFileIfExists(dictPath)
+	dictObj, err := readTargetWithMeta(dictPath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", dictPath, err)
 	}
-	if !exists {
-		perm = 0644
-	}
-	dictStr := string(dictBytes)
+	dictStr := string(dictObj.data)
 	if !strings.Contains(dictStr, "ChilliSpot-Max-Total-Octets") {
 		chillispotDict := "\nVENDOR\tChilliSpot\t14559\nBEGIN-VENDOR\tChilliSpot\nATTRIBUTE\tChilliSpot-Max-Input-Octets\t1\tinteger\nATTRIBUTE\tChilliSpot-Max-Output-Octets\t2\tinteger\nATTRIBUTE\tChilliSpot-Max-Total-Octets\t3\tinteger\nATTRIBUTE\tChilliSpot-Max-Total-Gigawords\t10\tinteger\nEND-VENDOR\tChilliSpot\n"
-		return atomicWriteFile(dictPath, append(dictBytes, []byte(chillispotDict)...), perm)
+		return writeObjectContent(dictObj, dictPath, append(dictObj.data, []byte(chillispotDict)...), 0644)
 	}
 	if !strings.Contains(dictStr, "ChilliSpot-Max-Total-Gigawords") {
 		updated := strings.Replace(dictStr, "END-VENDOR\tChilliSpot", "ATTRIBUTE\tChilliSpot-Max-Total-Gigawords\t10\tinteger\nEND-VENDOR\tChilliSpot", 1)
 		if updated == dictStr {
 			updated = dictStr + "\nBEGIN-VENDOR\tChilliSpot\nATTRIBUTE\tChilliSpot-Max-Total-Gigawords\t10\tinteger\nEND-VENDOR\tChilliSpot\n"
 		}
-		return atomicWriteFile(dictPath, []byte(updated), perm)
+		return writeObjectContent(dictObj, dictPath, []byte(updated), 0644)
 	}
 	return nil
 }
@@ -449,50 +560,41 @@ func EnsureChilliSpotDictionary(baseDir string) error {
 // SyncFreeRADIUSConfig updates ONLY NetPilot-owned fenced blocks inside clients.conf and
 // mods-config/files/authorize (plus missing dictionary attributes and unowned default site).
 // This function MUST only be invoked inside the approved Wizard apply workflow.
-// Read errors (non-ENOENT) always abort without overwriting existing files, and user-owned
-// artifacts (such as default.apk-new / default-opkg) are never deleted.
+// Read errors (non-ENOENT) always abort without overwriting existing files, symlinks are
+// never replaced with regular files, target ownership/mode/xattrs are preserved, and
+// user-owned artifacts (such as default.apk-new / default-opkg) are never deleted.
 func SyncFreeRADIUSConfig(baseDir, secret string, users []db.User) error {
 	validSecret, err := ValidateProvisioningSecret(secret)
 	if err != nil {
 		return err
 	}
 
-	// Pre-read ALL target files before writing anything so a single read error aborts cleanly.
+	// Pre-read ALL target files and metadata before writing anything so any error aborts cleanly.
 	clientsPath := filepath.Join(baseDir, "clients.conf")
-	oldClients, clientsExists, clientsPerm, err := readFileIfExists(clientsPath)
+	clientsObj, err := readTargetWithMeta(clientsPath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", clientsPath, err)
 	}
-	if !clientsExists {
-		clientsPerm = 0640
-	}
 
 	authPath := filepath.Join(baseDir, "mods-config", "files", "authorize")
-	oldAuth, authExists, authPerm, err := readFileIfExists(authPath)
+	authObj, err := readTargetWithMeta(authPath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", authPath, err)
 	}
-	if !authExists {
-		authPerm = 0640
-	}
 
 	dictPath := filepath.Join(baseDir, "dictionary")
-	_, _, _, err = readFileIfExists(dictPath)
-	if err != nil {
+	if _, err := readTargetWithMeta(dictPath); err != nil {
 		return fmt.Errorf("read %s: %w", dictPath, err)
 	}
 
 	defaultSitePath := filepath.Join(baseDir, "sites-enabled", "default")
-	existingSite, siteExists, sitePerm, err := readFileIfExists(defaultSitePath)
+	siteObj, err := readTargetWithMeta(defaultSitePath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", defaultSitePath, err)
 	}
-	if !siteExists {
-		sitePerm = 0640
-	}
 
 	// 1. Update fenced NetPilot block in clients.conf (never touch custom clients outside the fence).
-	clientsStr := string(oldClients)
+	clientsStr := string(clientsObj.data)
 	outside := stripManagedBlock(clientsStr)
 	if !hasActiveLocalhostClient(outside) {
 		clientsBlock := fmt.Sprintf(`client netpilot_localhost {
@@ -500,7 +602,7 @@ func SyncFreeRADIUSConfig(baseDir, secret string, users []db.User) error {
 	secret = %s
 	require_message_authenticator = yes
 }`, validSecret)
-		if err := atomicWriteFile(clientsPath, []byte(upsertManagedBlock(clientsStr, clientsBlock, false)), clientsPerm); err != nil {
+		if err := writeObjectContent(clientsObj, clientsPath, []byte(upsertManagedBlock(clientsStr, clientsBlock, false)), 0640); err != nil {
 			return fmt.Errorf("write %s: %w", clientsPath, err)
 		}
 	}
@@ -515,9 +617,9 @@ func SyncFreeRADIUSConfig(baseDir, secret string, users []db.User) error {
 		}
 	}
 
-	// 3. Only manage sites-enabled/default if missing or already tagged with siteHeader.
-	// Never delete default.apk-new, default-opkg, or any user-owned configuration artifact.
-	ownsSite := !siteExists || strings.Contains(string(existingSite), siteHeader)
+	// 3. Only manage sites-enabled/default if missing or its target already carries siteHeader.
+	// Never replace a symlink with a regular file and never delete default.apk-new / default-opkg.
+	ownsSite := !siteObj.exists || strings.Contains(string(siteObj.data), siteHeader)
 	if ownsSite {
 		modEnabled := func(mod string) bool {
 			_, stErr := os.Stat(filepath.Join(baseDir, "mods-enabled", mod))
@@ -570,7 +672,7 @@ server default {
 	}
 }
 `, siteHeader, strings.Join(authzLines, "\n"), strings.Join(authLines, "\n"), strings.Join(acctLines, "\n"))
-		if err := atomicWriteFile(defaultSitePath, []byte(defaultSite), sitePerm); err != nil {
+		if err := writeObjectContent(siteObj, defaultSitePath, []byte(defaultSite), 0640); err != nil {
 			return fmt.Errorf("write %s: %w", defaultSitePath, err)
 		}
 	}
@@ -603,7 +705,7 @@ server default {
 		}
 		sb.WriteString("\tFall-Through = No\n\n")
 	}
-	if err := atomicWriteFile(authPath, []byte(upsertManagedBlock(string(oldAuth), sb.String(), true)), authPerm); err != nil {
+	if err := writeObjectContent(authObj, authPath, []byte(upsertManagedBlock(string(authObj.data), sb.String(), true)), 0640); err != nil {
 		return fmt.Errorf("write %s: %w", authPath, err)
 	}
 	return nil
@@ -704,24 +806,32 @@ func BuildWizardPlan(opts WizardOptions) (*WizardPlan, error) {
 
 	// sites-enabled/default inspection (read-only)
 	sitePath := filepath.Join(radDir, "sites-enabled", "default")
-	existingSite, siteExists, _, err := readFileIfExists(sitePath)
+	siteObj, err := readTargetWithMeta(sitePath)
 	if err != nil {
 		return nil, fmt.Errorf("inspect %s: %w", sitePath, err)
 	}
-	if !siteExists || strings.Contains(string(existingSite), siteHeader) {
+	if !siteObj.exists || strings.Contains(string(siteObj.data), siteHeader) {
 		op := "create"
-		if siteExists {
+		if siteObj.exists {
 			op = "update"
+		}
+		reason := "Create/update NetPilot-owned default virtual server (no user-owned files deleted)."
+		if siteObj.isSymlink {
+			reason = fmt.Sprintf("Update resolved target %s (symlink %s preserved intact).", siteObj.resolvedPath, sitePath)
 		}
 		plan.Actions = append(plan.Actions, PlannedAction{
 			Kind:       "file",
 			Target:     sitePath,
 			Operation:  op,
-			Reason:     "Create/update NetPilot-owned default virtual server (no user-owned files deleted).",
+			Reason:     reason,
 			Reversible: true,
 		})
 	} else {
-		plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s is customized (no NetPilot header); Wizard will preserve it untouched.", sitePath))
+		if siteObj.isSymlink {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s is a symlink to customized %s (no NetPilot header); Wizard will preserve both symlink and target untouched.", sitePath, siteObj.resolvedPath))
+		} else {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s is customized (no NetPilot header); Wizard will preserve it untouched.", sitePath))
+		}
 	}
 
 	// mods-config/files/authorize inspection (read-only)
@@ -771,6 +881,15 @@ func BuildWizardPlan(opts WizardOptions) (*WizardPlan, error) {
 			Reason:     reason,
 			Reversible: false,
 		})
+		if opts.Backend == "mysql" && opts.DBName != "" {
+			if cliBin, _ := findSQLCLI("mysql"); cliBin != "" {
+				if eng, eErr := inspectMySQLTableEngines(opts, cliBin); eErr != nil {
+					plan.Warnings = append(plan.Warnings, fmt.Sprintf("MySQL/MariaDB atomicity check warning: %v", eErr))
+				} else {
+					plan.Warnings = append(plan.Warnings, fmt.Sprintf("Verified radcheck/radreply storage engine: %s (transactional).", eng))
+				}
+			}
+		}
 		if conflicts, cErr := inspectSQLUserConflicts(opts); cErr == nil && len(conflicts) > 0 {
 			for _, c := range conflicts {
 				action := "will be SKIPPED"
@@ -829,33 +948,156 @@ func FormatWizardPlan(w io.Writer, plan *WizardPlan) {
 	}
 }
 
+func snapshotDirEntries(root string) (map[string]string, error) {
+	entries := map[string]string{}
+	info, err := os.Lstat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return entries, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", root)
+	}
+	err = filepath.Walk(root, func(p string, fi os.FileInfo, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		rel, rErr := filepath.Rel(root, p)
+		if rErr != nil {
+			return rErr
+		}
+		if rel == "." || strings.HasPrefix(rel, ".netpilot-wizard-backup-") {
+			if fi.IsDir() && rel != "." && strings.HasPrefix(rel, ".netpilot-wizard-backup-") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		desc := fmt.Sprintf("mode=%o size=%d", fi.Mode(), fi.Size())
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if tgt, lErr := os.Readlink(p); lErr == nil {
+				desc += " link=" + tgt
+			}
+		} else if fi.Mode().IsRegular() {
+			data, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			sum := sha256.Sum256(data)
+			desc += " sha256=" + hex.EncodeToString(sum[:])
+		}
+		entries[rel] = desc
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func dirSnapshotsDiffer(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return true
+		}
+	}
+	return false
+}
+
+func installedDepSet(deps []BridgeDep) map[string]bool {
+	out := map[string]bool{}
+	for _, d := range deps {
+		if d.Installed {
+			out[d.Name] = true
+		}
+	}
+	return out
+}
+
 func captureFileBackups(radDir string, backupDir string, targets []string) ([]fileBackup, error) {
 	if err := os.MkdirAll(backupDir, 0700); err != nil {
 		return nil, fmt.Errorf("create backup dir %s: %w", backupDir, err)
 	}
 	backups := make([]fileBackup, 0, len(targets))
+	type manifestXattr struct {
+		Name        string `json:"name"`
+		ValueBase64 string `json:"value_base64"`
+	}
+	type manifestEntry struct {
+		OrigPath     string          `json:"orig_path"`
+		BackupPath   string          `json:"backup_path,omitempty"`
+		Existed      bool            `json:"existed"`
+		IsSymlink    bool            `json:"is_symlink,omitempty"`
+		LinkTarget   string          `json:"link_target,omitempty"`
+		ResolvedPath string          `json:"resolved_path,omitempty"`
+		Mode         os.FileMode     `json:"mode"`
+		HasOwner     bool            `json:"has_owner,omitempty"`
+		UID          int             `json:"uid,omitempty"`
+		GID          int             `json:"gid,omitempty"`
+		HasXattrs    bool            `json:"has_xattrs,omitempty"`
+		Xattrs       []manifestXattr `json:"xattrs,omitempty"`
+	}
+	manifest := make([]manifestEntry, 0, len(targets))
+
 	for _, target := range targets {
-		data, exists, perm, err := readFileIfExists(target)
+		obj, err := readTargetWithMeta(target)
 		if err != nil {
 			return nil, fmt.Errorf("backup read %s: %w", target, err)
 		}
 		fb := fileBackup{
-			origPath: target,
-			existed:  exists,
-			perm:     perm,
+			origPath:     target,
+			existed:      obj.exists,
+			isSymlink:    obj.isSymlink,
+			linkTarget:   obj.linkTarget,
+			resolvedPath: obj.resolvedPath,
+			perm:         fullPermMode(obj.meta.Mode),
+			meta:         obj.meta,
 		}
-		if exists {
+		if obj.exists {
 			rel, rErr := filepath.Rel(radDir, target)
 			if rErr != nil {
 				rel = filepath.Base(target)
 			}
 			bp := filepath.Join(backupDir, strings.ReplaceAll(rel, string(filepath.Separator), "__"))
-			if err := atomicWriteFile(bp, data, perm); err != nil {
+			if err := atomicWriteFile(bp, obj.data, 0600); err != nil {
 				return nil, fmt.Errorf("write backup %s: %w", bp, err)
 			}
 			fb.backupPath = bp
 		}
 		backups = append(backups, fb)
+		var xattrs []manifestXattr
+		if len(fb.meta.Xattrs) > 0 {
+			xattrs = make([]manifestXattr, 0, len(fb.meta.Xattrs))
+			for _, xa := range fb.meta.Xattrs {
+				xattrs = append(xattrs, manifestXattr{
+					Name:        xa.Name,
+					ValueBase64: base64.StdEncoding.EncodeToString(xa.Value),
+				})
+			}
+		}
+		manifest = append(manifest, manifestEntry{
+			OrigPath:     fb.origPath,
+			BackupPath:   fb.backupPath,
+			Existed:      fb.existed,
+			IsSymlink:    fb.isSymlink,
+			LinkTarget:   fb.linkTarget,
+			ResolvedPath: fb.resolvedPath,
+			Mode:         fb.meta.Mode,
+			HasOwner:     fb.meta.HasOwner,
+			UID:          fb.meta.UID,
+			GID:          fb.meta.GID,
+			HasXattrs:    fb.meta.HasXattrs,
+			Xattrs:       xattrs,
+		})
+	}
+	if raw, mErr := json.MarshalIndent(manifest, "", "  "); mErr == nil {
+		if wErr := atomicWriteFile(filepath.Join(backupDir, "metadata.json"), append(raw, '\n'), 0600); wErr != nil {
+			return nil, fmt.Errorf("write backup metadata manifest: %w", wErr)
+		}
 	}
 	return backups, nil
 }
@@ -864,6 +1106,10 @@ func restoreFileBackups(backups []fileBackup) []string {
 	var errs []string
 	for i := len(backups) - 1; i >= 0; i-- {
 		fb := backups[i]
+		if fb.preserveOnly {
+			// Package install may have created this file, and post-install snapshot failed; never delete it.
+			continue
+		}
 		if !fb.existed {
 			if err := os.Remove(fb.origPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, fmt.Sprintf("remove new file %s: %v", fb.origPath, err))
@@ -875,7 +1121,36 @@ func restoreFileBackups(backups []fileBackup) []string {
 			errs = append(errs, fmt.Sprintf("read backup %s: %v", fb.backupPath, err))
 			continue
 		}
-		if err := atomicWriteFile(fb.origPath, data, fb.perm); err != nil {
+		if fb.isSymlink {
+			// Restore symlink itself if missing or changed, and restore resolved target file with full metadata.
+			lfi, lErr := os.Lstat(fb.origPath)
+			needLink := lErr != nil || lfi.Mode()&os.ModeSymlink == 0
+			if !needLink {
+				if curTarget, rErr := os.Readlink(fb.origPath); rErr != nil || curTarget != fb.linkTarget {
+					needLink = true
+				}
+			}
+			if needLink {
+				if err := atomicWriteSymlink(fb.origPath, fb.linkTarget); err != nil {
+					errs = append(errs, fmt.Sprintf("restore symlink %s -> %s: %v", fb.origPath, fb.linkTarget, err))
+					continue
+				}
+			}
+			target := fb.resolvedPath
+			if target == "" {
+				target = fb.origPath
+			}
+			if err := atomicWriteFileMeta(target, data, fb.meta); err != nil {
+				errs = append(errs, fmt.Sprintf("restore symlink target %s: %v", target, err))
+			}
+			continue
+		}
+		// Never silently follow/clobber if a regular file was replaced with a symlink unexpectedly.
+		if lfi, lErr := os.Lstat(fb.origPath); lErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, fmt.Sprintf("refusing to restore regular file over unexpected symlink %s", fb.origPath))
+			continue
+		}
+		if err := atomicWriteFileMeta(fb.origPath, data, fb.meta); err != nil {
 			errs = append(errs, fmt.Sprintf("restore %s: %v", fb.origPath, err))
 		}
 	}
@@ -883,8 +1158,10 @@ func restoreFileBackups(backups []fileBackup) []string {
 }
 
 // RunWizard builds a read-only plan first. Unless opts.Apply is true, NO file, package,
-// database, or service is touched. When Apply is true, it backs up every target file,
-// records a change journal, validates with `radiusd -C`, and rolls back file changes on error.
+// database, or service is touched. When Apply is true, it backs up every target file
+// (preserving ownership, full mode bits, xattrs/ACLs, and symlinks), records a change journal,
+// validates with `radiusd -d <radDir> -C`, and rolls back file changes on error without
+// misreporting irreversible or uncertain package/SQL operations as rolled back.
 func RunWizard(opts WizardOptions) WizardReport {
 	radDir := strings.TrimSpace(opts.RadDir)
 	if radDir == "" {
@@ -932,7 +1209,7 @@ func RunWizard(opts WizardOptions) WizardReport {
 	}
 	backupDir := filepath.Join(radDir, fmt.Sprintf(".netpilot-wizard-backup-%d", time.Now().UTC().UnixNano()))
 
-	// Snapshot 1: pre-package-install user state (preserves existing user files).
+	// Snapshot 1: pre-package-install user state (preserves existing user files, metadata, and symlinks).
 	preInstallBackups, err := captureFileBackups(radDir, filepath.Join(backupDir, "pre-install"), backupTargets)
 	if err != nil {
 		report.Messages = append(report.Messages, fmt.Sprintf("Wizard aborted before applying (backup failed): %v", err))
@@ -940,10 +1217,7 @@ func RunWizard(opts WizardOptions) WizardReport {
 	}
 	report.BackupDir = backupDir
 
-	// Track active rollback target list. Initially equals pre-install snapshot; after package install,
-	// any brand-new package-created default file is preserved rather than deleted on rollback.
 	rollbackBackups := preInstallBackups
-	pkgInstalled := false
 
 	rollback := func(reason string) WizardReport {
 		report.Success = false
@@ -953,28 +1227,38 @@ func RunWizard(opts WizardOptions) WizardReport {
 		report.RollbackErrors = append(report.RollbackErrors, rbErrs...)
 
 		var irrev []string
+		var uncertain []string
 		for _, j := range report.Journal {
-			if !j.Reversible && (j.Status == "ok" || j.Status == "partial") {
+			if !j.Reversible && (j.Status == "ok" || j.Status == "partial" || j.Status == "unknown") {
 				msg := fmt.Sprintf("%s %s (%s)", j.Step, j.Target, j.Status)
 				irrev = append(irrev, msg)
+				if j.Status == "partial" || j.Status == "unknown" {
+					uncertain = append(uncertain, msg)
+				}
 				report.RollbackErrors = append(report.RollbackErrors, msg+" could not be auto-rolled back")
+			} else if j.Step == "backup-post-install" && j.Status == "failed" {
+				msg := fmt.Sprintf("%s %s (%s)", j.Step, j.Target, j.Status)
+				uncertain = append(uncertain, msg)
+				report.RollbackErrors = append(report.RollbackErrors, msg+" prevented verifying package-created defaults")
 			}
 		}
 		report.IrreversibleOps = irrev
-		report.FullRollback = report.FilesRolledBack && len(irrev) == 0
+		report.UncertainOps = uncertain
+		report.FullRollback = report.FilesRolledBack && len(irrev) == 0 && len(uncertain) == 0
 		report.RolledBack = report.FullRollback
 
 		if report.FullRollback {
 			report.Messages = append(report.Messages, "Wizard failed and fully rolled back file changes: "+reason)
 		} else if report.FilesRolledBack && len(irrev) > 0 {
-			report.Messages = append(report.Messages, fmt.Sprintf("Wizard failed (%s). Modified configuration files were restored (package-created defaults preserved), but irreversible operations remain: %s. Backups retained at %s.", reason, strings.Join(irrev, "; "), backupDir))
+			report.Messages = append(report.Messages, fmt.Sprintf("Wizard failed (%s). Modified configuration files were restored (package-created defaults preserved), but irreversible or uncertain operations remain: %s. Manual review may be required. Backups retained at %s.", reason, strings.Join(irrev, "; "), backupDir))
 		} else {
-			report.Messages = append(report.Messages, fmt.Sprintf("Wizard failed (%s). Rollback was INCOMPLETE; backups retained at %s.", reason, backupDir))
+			report.Messages = append(report.Messages, fmt.Sprintf("Wizard failed (%s). Rollback was INCOMPLETE; manual recovery may be required. Backups retained at %s.", reason, backupDir))
 		}
 		return report
 	}
 
 	// 1. Optional package installation (only required deps for backend, plus optional if requested).
+	pkgAttempted := false
 	if opts.InstallMissing {
 		var missing []string
 		for _, d := range report.Dependencies {
@@ -982,61 +1266,124 @@ func RunWizard(opts WizardOptions) WizardReport {
 				missing = append(missing, d.Name)
 			}
 		}
-		if len(missing) > 0 {
+		if len(missing) == 0 {
+			report.PackageStatus = "not_needed"
+		} else {
 			pkgMgr := radius.PkgManager()
-			_, _ = opts.execCmd(pkgMgr, "update")
+			preDeps := installedDepSet(report.Dependencies)
+			preDirSnap, preDirErr := snapshotDirEntries(radDir)
+
+			// Package-manager index/cache updates mutate state outside the file rollback boundary.
+			// Treat both succeeded and failed updates conservatively as non-reversible.
+			if uOut, uErr := opts.execCmd(pkgMgr, "update"); uErr != nil {
+				report.Journal = append(report.Journal, JournalEntry{
+					Step: "package-update", Target: pkgMgr + " update", Status: "unknown",
+					Detail:     fmt.Sprintf("index update failed; partial cache/index changes cannot be excluded: %s", strings.TrimSpace(string(uOut))),
+					Reversible: false,
+				})
+				report.Messages = append(report.Messages, fmt.Sprintf("Warning: '%s update' failed (%v): %s (partial index/cache changes cannot be excluded)", pkgMgr, uErr, strings.TrimSpace(string(uOut))))
+			} else {
+				report.Journal = append(report.Journal, JournalEntry{
+					Step: "package-update", Target: pkgMgr + " update", Status: "ok",
+					Detail:     "package index/cache updated (not auto-restored on rollback)",
+					Reversible: false,
+				})
+			}
+
 			verb := "install"
 			if pkgMgr == "apk" {
 				verb = "add"
 			}
 			args := append([]string{verb}, missing...)
+			pkgAttempted = true
+			pkgIdx := len(report.Journal)
+			// Record package install as attempted/unknown BEFORE invoking the package manager.
+			report.Journal = append(report.Journal, JournalEntry{
+				Step: "package", Target: strings.Join(missing, ","), Status: "unknown",
+				Detail: "package installation attempted", Reversible: false,
+			})
+
 			out, pErr := opts.execCmd(pkgMgr, args...)
-			if pErr != nil {
+
+			// ALWAYS inspect post-install state (both on success AND on failure!).
+			postInstallBackups, postSnapErr := captureFileBackups(radDir, filepath.Join(backupDir, "post-install"), backupTargets)
+			postDeps, postDepErr := resolveBridgeDependenciesWith(backend, radDir, opts.LookPathFn)
+			postDirSnap, postDirErr := snapshotDirEntries(radDir)
+
+			createdDefaults := 0
+			merged := make([]fileBackup, len(preInstallBackups))
+			for i := range preInstallBackups {
+				if preInstallBackups[i].existed {
+					// Always preserve original user file from pre-install snapshot.
+					merged[i] = preInstallBackups[i]
+				} else if postSnapErr == nil && postInstallBackups[i].existed {
+					// Package created this default file — preserve it on rollback instead of deleting.
+					merged[i] = postInstallBackups[i]
+					createdDefaults++
+				} else if postSnapErr != nil {
+					// Post-install snapshot failed: do NOT delete this file during rollback in case the package created it.
+					fb := preInstallBackups[i]
+					fb.preserveOnly = true
+					merged[i] = fb
+				} else {
+					// Neither user nor package created this file; safe to remove if NetPilot creates it.
+					merged[i] = preInstallBackups[i]
+				}
+			}
+			rollbackBackups = merged
+
+			if postSnapErr != nil {
 				report.Journal = append(report.Journal, JournalEntry{
-					Step: "package", Target: strings.Join(missing, ","), Status: "failed",
-					Detail: strings.TrimSpace(string(out)), Reversible: false,
+					Step: "backup-post-install", Target: radDir, Status: "failed",
+					Detail: postSnapErr.Error(), Reversible: false,
 				})
-				return rollback(fmt.Sprintf("%s %s %v failed: %v", pkgMgr, verb, missing, pErr))
 			}
-			pkgInstalled = true
-			report.Journal = append(report.Journal, JournalEntry{
-				Step: "package", Target: strings.Join(missing, ","), Status: "ok", Reversible: false,
-			})
+
+			var newlyInstalled []string
+			if postDepErr == nil {
+				report.Dependencies = postDeps
+				postSet := installedDepSet(postDeps)
+				for _, pkg := range missing {
+					if !preDeps[pkg] && postSet[pkg] {
+						newlyInstalled = append(newlyInstalled, pkg)
+					}
+				}
+			}
+			dirChanged := preDirErr == nil && postDirErr == nil && dirSnapshotsDiffer(preDirSnap, postDirSnap)
+
+			if pErr != nil {
+				detail := strings.TrimSpace(string(out))
+				switch {
+				case postSnapErr != nil || postDepErr != nil || preDirErr != nil || postDirErr != nil:
+					report.PackageStatus = "unknown"
+					report.Journal[pkgIdx].Status = "unknown"
+					report.Journal[pkgIdx].Detail = fmt.Sprintf("package command failed and resulting state could not be determined: %s", detail)
+				case len(newlyInstalled) > 0 || createdDefaults > 0 || dirChanged:
+					report.PackageStatus = "partial"
+					report.Journal[pkgIdx].Status = "partial"
+					report.Journal[pkgIdx].Detail = fmt.Sprintf("partial installation side effects detected (newly_installed=%v created_defaults=%d dir_changed=%v): %s", newlyInstalled, createdDefaults, dirChanged, detail)
+				default:
+					// Do NOT claim zero system side effects: package maintainer scripts and package-manager
+					// state may affect paths outside radDir and outside monitored dependency probes.
+					report.PackageStatus = "failed_no_observed_changes"
+					report.Journal[pkgIdx].Status = "unknown"
+					report.Journal[pkgIdx].Detail = fmt.Sprintf("no observed changes in monitored dependencies or %s (content/metadata/symlink), but package-manager/system side effects outside monitored targets cannot be ruled out: %s", radDir, detail)
+				}
+				return rollback(fmt.Sprintf("%s %s %v failed (%s): %v", pkgMgr, verb, missing, report.PackageStatus, pErr))
+			}
+
+			report.PackageStatus = "ok"
+			report.Journal[pkgIdx].Status = "ok"
+			report.Journal[pkgIdx].Detail = fmt.Sprintf("installed=%v", missing)
 			report.Messages = append(report.Messages, fmt.Sprintf("Installed missing %s backend packages via %s: %v", backend, pkgMgr, missing))
-			if updated, dErr := resolveBridgeDependenciesWith(backend, radDir, opts.LookPathFn); dErr == nil {
-				report.Dependencies = updated
+			if postSnapErr != nil {
+				return rollback(fmt.Sprintf("post-install backup failed: %v", postSnapErr))
 			}
 		}
 	}
+	_ = pkgAttempted
 
-	// Snapshot 2 (post-install, pre-NetPilot-mutation):
-	// For files that did NOT exist before install but were created by the package manager,
-	// capture those package-owned defaults so rollback restores them instead of deleting them.
-	if pkgInstalled {
-		postInstallBackups, bErr := captureFileBackups(radDir, filepath.Join(backupDir, "post-install"), backupTargets)
-		if bErr != nil {
-			report.Journal = append(report.Journal, JournalEntry{
-				Step: "backup-post-install", Target: radDir, Status: "failed", Detail: bErr.Error(), Reversible: true,
-			})
-			return rollback(fmt.Sprintf("post-install backup failed: %v", bErr))
-		}
-		merged := make([]fileBackup, len(preInstallBackups))
-		for i := range preInstallBackups {
-			if preInstallBackups[i].existed {
-				// Always preserve original user file from pre-install snapshot.
-				merged[i] = preInstallBackups[i]
-			} else if postInstallBackups[i].existed {
-				// Package created this default file — preserve it on rollback instead of deleting.
-				merged[i] = postInstallBackups[i]
-			} else {
-				// Neither user nor package created this file; safe to remove if NetPilot creates it.
-				merged[i] = preInstallBackups[i]
-			}
-		}
-		rollbackBackups = merged
-	}
-
-	// 2. Sync fenced NetPilot blocks & missing dictionary entries (preserving user customizations).
+	// 2. Sync fenced NetPilot blocks & missing dictionary entries (preserving user customizations, metadata & symlinks).
 	if err := SyncFreeRADIUSConfig(radDir, validSecret, opts.Users); err != nil {
 		report.Journal = append(report.Journal, JournalEntry{
 			Step: "config", Target: radDir, Status: "failed", Detail: err.Error(), Reversible: true,
@@ -1048,9 +1395,28 @@ func RunWizard(opts WizardOptions) WizardReport {
 	})
 	report.Messages = append(report.Messages, fmt.Sprintf("Updated fenced NetPilot blocks in %s (backend=%s)", radDir, backend))
 
+	updateAggregateSQLStatus := func() {
+		switch {
+		case report.SQLInitStatus == "" && report.SQLUsersStatus == "":
+			report.SQLStatus = ""
+		case report.SQLInitStatus == "":
+			report.SQLStatus = report.SQLUsersStatus
+		case report.SQLUsersStatus == "":
+			report.SQLStatus = report.SQLInitStatus
+		case report.SQLInitStatus == "ok" && report.SQLUsersStatus == "ok":
+			report.SQLStatus = "ok"
+		default:
+			// Never let SQL user import status (e.g. confirmed_rollback) imply that
+			// SQL schema initialization was rolled back or unchanged.
+			report.SQLStatus = "partial"
+		}
+	}
+
 	// 3. Optional SQL schema initialization (explicitly selected inside Wizard only).
 	if opts.SQLInit {
 		if err := applyWizardSQLInit(opts); err != nil {
+			report.SQLInitStatus = "partial"
+			updateAggregateSQLStatus()
 			report.Journal = append(report.Journal, JournalEntry{
 				Step: "sql-schema", Target: opts.DBName, Status: "partial",
 				Detail:     "non-transactional schema import failed; partial database changes may remain: " + err.Error(),
@@ -1058,6 +1424,8 @@ func RunWizard(opts WizardOptions) WizardReport {
 			})
 			return rollback(fmt.Sprintf("SQL schema init failed (partial database changes may remain): %v", err))
 		}
+		report.SQLInitStatus = "ok"
+		updateAggregateSQLStatus()
 		report.Journal = append(report.Journal, JournalEntry{
 			Step: "sql-schema", Target: opts.DBName, Status: "ok", Reversible: false,
 		})
@@ -1066,19 +1434,44 @@ func RunWizard(opts WizardOptions) WizardReport {
 
 	// 4. Optional one-time SQL user import (explicitly selected inside Wizard only).
 	if opts.ImportUsersSQL {
-		imported, skipped, err := applyWizardSQLUsers(opts)
-		if err != nil {
+		res := applyWizardSQLUsers(opts)
+		report.SQLUsersStatus = res.Outcome
+		updateAggregateSQLStatus()
+		if res.Err != nil {
+			status := "unknown"
+			detail := res.Err.Error()
+			switch res.Outcome {
+			case "confirmed_no_writes":
+				status = "failed"
+				detail = "confirmed no writes to radcheck/radreply before SQL user import: " + detail
+			case "confirmed_rollback":
+				status = "failed"
+				detail = "confirmed transactional rollback of radcheck/radreply (user tables unchanged): " + detail
+			case "partial":
+				status = "partial"
+				detail = "partial SQL user writes detected in radcheck/radreply; manual database review required: " + detail
+			default:
+				status = "unknown"
+				detail = "SQL user import outcome could not be verified; database changes may remain: " + detail
+			}
+			if report.SQLInitStatus == "ok" {
+				detail = "SQL schema initialization remains applied (NOT rolled back); " + detail
+			}
 			report.Journal = append(report.Journal, JournalEntry{
-				Step: "sql-users", Target: opts.DBName, Status: "failed", Detail: err.Error(), Reversible: false,
+				Step: "sql-users", Target: opts.DBName, Status: status, Detail: detail, Reversible: false,
 			})
-			return rollback(fmt.Sprintf("SQL user import failed: %v", err))
+			msg := fmt.Sprintf("SQL user import failed (sql_users_status=%s): %v", res.Outcome, res.Err)
+			if report.SQLInitStatus == "ok" {
+				msg = fmt.Sprintf("SQL schema init remains applied; %s", msg)
+			}
+			return rollback(msg)
 		}
 		report.Journal = append(report.Journal, JournalEntry{
 			Step: "sql-users", Target: opts.DBName, Status: "ok",
-			Detail:     fmt.Sprintf("imported=%d skipped=%d replace_managed=%v", imported, skipped, opts.ReplaceManagedAttrs),
+			Detail:     fmt.Sprintf("imported=%d skipped=%d replace_managed=%v engine=%s", res.Imported, res.Skipped, opts.ReplaceManagedAttrs, res.Engine),
 			Reversible: false,
 		})
-		report.Messages = append(report.Messages, fmt.Sprintf("SQL user import complete in %s (%s): imported=%d skipped=%d replace_managed=%v", opts.DBName, backend, imported, skipped, opts.ReplaceManagedAttrs))
+		report.Messages = append(report.Messages, fmt.Sprintf("SQL user import complete in %s (%s): imported=%d skipped=%d replace_managed=%v", opts.DBName, backend, res.Imported, res.Skipped, opts.ReplaceManagedAttrs))
 	}
 
 	// 5. Validate the ACTUAL target directory (`radiusd -d <radDir> -C`) before reporting success.
@@ -1165,7 +1558,7 @@ func applyWizardSQLInit(opts WizardOptions) error {
 			return err
 		}
 		if _, stErr := os.Stat(opts.DBName); stErr == nil {
-			chkOut, cErr := opts.execCmd(cliBin, opts.DBName, "SELECT name FROM sqlite_master WHERE type='table' AND name='radcheck';")
+			chkOut, cErr := opts.execCmd(cliBin, "-bail", "-batch", opts.DBName, "SELECT name FROM sqlite_master WHERE type='table' AND name='radcheck';")
 			if cErr == nil && strings.TrimSpace(string(chkOut)) == "radcheck" {
 				return nil // already initialized
 			}
@@ -1176,6 +1569,70 @@ func applyWizardSQLInit(opts WizardOptions) error {
 		return fmt.Errorf("%s failed: %v (%s)", formatCmdDisplay(cliBin, cliArgs, envHint), err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// inspectMySQLTableEngines verifies that radcheck and radreply both use a transactional
+// storage engine (InnoDB). Non-transactional engines (e.g. MyISAM, MEMORY, CSV, Aria) or
+// indeterminate engine lookups fail closed before any write occurs.
+func inspectMySQLTableEngines(opts WizardOptions, cliBin string) (string, error) {
+	q := "SELECT TABLE_NAME, UPPER(COALESCE(ENGINE, '')) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('radcheck', 'radreply') ORDER BY TABLE_NAME;"
+	qArgs, envHint, err := buildTSVQueryArgs("mysql", opts.DBName, opts.Host, opts.Port, opts.User, q)
+	if err != nil {
+		return "", err
+	}
+	out, rErr := opts.execCmd(cliBin, qArgs...)
+	if rErr != nil {
+		return "", fmt.Errorf("inspect MySQL/MariaDB table engines (%s): %v (%s)", formatCmdDisplay(cliBin, qArgs, envHint), rErr, strings.TrimSpace(string(out)))
+	}
+	engines := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		engines[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.ToUpper(strings.TrimSpace(parts[1]))
+	}
+	for _, tbl := range []string{"radcheck", "radreply"} {
+		eng, ok := engines[tbl]
+		if !ok || eng == "" {
+			return "", fmt.Errorf("table %s storage engine could not be determined; refusing import to protect atomicity", tbl)
+		}
+		if eng != "INNODB" {
+			return eng, fmt.Errorf("table %s uses non-transactional storage engine %s (InnoDB required for atomic rollback); refusing import", tbl, eng)
+		}
+	}
+	return "INNODB", nil
+}
+
+// snapshotSQLTablesHash computes a SHA-256 hash over radcheck and radreply rows without
+// storing or logging any credential or user data. Used solely to verify whether a failed
+// SQL import left the database unchanged, partially modified, or indeterminate.
+func snapshotSQLTablesHash(opts WizardOptions, dialect, cliBin string) (string, error) {
+	h := sha256.New()
+	for _, tbl := range []string{"radcheck", "radreply"} {
+		q := fmt.Sprintf("SELECT username, attribute, op, value FROM %s ORDER BY username, attribute, op, value;", tbl)
+		qArgs, envHint, err := buildTSVQueryArgs(dialect, opts.DBName, opts.Host, opts.Port, opts.User, q)
+		if err != nil {
+			return "", err
+		}
+		out, rErr := opts.execCmd(cliBin, qArgs...)
+		if rErr != nil {
+			return "", fmt.Errorf("snapshot %s (%s): %v", tbl, formatCmdDisplay(cliBin, qArgs, envHint), rErr)
+		}
+		h.Write([]byte(tbl + "\x00"))
+		lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+		sort.Strings(lines)
+		for _, ln := range lines {
+			if ln != "" {
+				h.Write([]byte(ln + "\n"))
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func isManagedAttr(attr string, list []string) bool {
@@ -1283,23 +1740,32 @@ func inspectSQLUserConflicts(opts WizardOptions) ([]SQLUserConflict, error) {
 	return conflicts, nil
 }
 
-func applyWizardSQLUsers(opts WizardOptions) (imported, skipped int, err error) {
+func applyWizardSQLUsers(opts WizardOptions) sqlImportResult {
 	dialect, err := NormalizeDialect(opts.Backend)
 	if err != nil {
-		return 0, 0, err
+		return sqlImportResult{Outcome: "confirmed_no_writes", Err: err}
 	}
 	cliArgs, envHint, err := buildSQLArgs(dialect, "", opts.DBName, opts.Host, opts.Port, opts.User)
 	if err != nil {
-		return 0, 0, err
+		return sqlImportResult{Outcome: "confirmed_no_writes", Err: err}
 	}
 	cliBin, pkgs := findSQLCLI(dialect)
 	if cliBin == "" {
-		return 0, 0, fmt.Errorf("DB CLI for %s not installed (required: %s)", dialect, strings.Join(pkgs, " "))
+		return sqlImportResult{Outcome: "confirmed_no_writes", Err: fmt.Errorf("DB CLI for %s not installed (required: %s)", dialect, strings.Join(pkgs, " "))}
+	}
+
+	engine := dialect
+	if dialect == "mysql" {
+		eng, engErr := inspectMySQLTableEngines(opts, cliBin)
+		if engErr != nil {
+			return sqlImportResult{Outcome: "confirmed_no_writes", Engine: eng, Err: engErr}
+		}
+		engine = eng
 	}
 
 	conflicts, cErr := inspectSQLUserConflicts(opts)
 	if cErr != nil {
-		return 0, 0, fmt.Errorf("inspect existing SQL users: %w", cErr)
+		return sqlImportResult{Outcome: "confirmed_no_writes", Engine: engine, Err: fmt.Errorf("inspect existing SQL users: %w", cErr)}
 	}
 	existingSet := map[string]bool{}
 	for _, c := range conflicts {
@@ -1307,6 +1773,7 @@ func applyWizardSQLUsers(opts WizardOptions) (imported, skipped int, err error) 
 	}
 
 	var toWrite []db.User
+	skipped := 0
 	for _, u := range opts.Users {
 		if !validUsername(u.Username) || (!u.Enabled && !opts.IncludeDisabled) {
 			continue
@@ -1318,13 +1785,39 @@ func applyWizardSQLUsers(opts WizardOptions) (imported, skipped int, err error) 
 		toWrite = append(toWrite, u)
 	}
 	if len(toWrite) == 0 {
-		return 0, skipped, nil
+		return sqlImportResult{Outcome: "ok", Imported: 0, Skipped: skipped, Engine: engine}
 	}
 
-	sqlText, count := GenerateUserSQL(toWrite, dialect, opts.IncludeDisabled, opts.ReplaceManagedAttrs)
-	out, err := opts.execStdin(cliBin, cliArgs, sqlText)
-	if err != nil {
-		return 0, skipped, fmt.Errorf("%s failed: %v (%s)", formatCmdDisplay(cliBin, cliArgs, envHint), err, strings.TrimSpace(string(out)))
+	// Capture a read-only SHA-256 digest of radcheck/radreply before writing so any
+	// failed import can verify whether rollback succeeded, partial writes remain, or outcome is unknown.
+	sqliteMissingBefore := false
+	if dialect == "sqlite" {
+		if _, stErr := os.Stat(opts.DBName); errors.Is(stErr, os.ErrNotExist) {
+			sqliteMissingBefore = true
+		}
 	}
-	return count, skipped, nil
+	preHash, preHashErr := snapshotSQLTablesHash(opts, dialect, cliBin)
+
+	sqlText, count := GenerateUserSQL(toWrite, dialect, opts.IncludeDisabled, opts.ReplaceManagedAttrs)
+	out, execErr := opts.execStdin(cliBin, cliArgs, sqlText)
+	if execErr != nil {
+		baseErr := fmt.Errorf("%s failed: %v (%s)", formatCmdDisplay(cliBin, cliArgs, envHint), execErr, strings.TrimSpace(string(out)))
+		if sqliteMissingBefore {
+			if _, stErr := os.Stat(opts.DBName); errors.Is(stErr, os.ErrNotExist) {
+				return sqlImportResult{Skipped: skipped, Outcome: "confirmed_no_writes", Engine: engine, Err: baseErr}
+			}
+		}
+		if preHashErr != nil {
+			return sqlImportResult{Skipped: skipped, Outcome: "unknown", Engine: engine, Err: fmt.Errorf("%w (pre-import verification unavailable: %v)", baseErr, preHashErr)}
+		}
+		postHash, postHashErr := snapshotSQLTablesHash(opts, dialect, cliBin)
+		if postHashErr != nil {
+			return sqlImportResult{Skipped: skipped, Outcome: "unknown", Engine: engine, Err: fmt.Errorf("%w (post-failure verification failed: %v)", baseErr, postHashErr)}
+		}
+		if postHash == preHash {
+			return sqlImportResult{Skipped: skipped, Outcome: "confirmed_rollback", Engine: engine, Err: baseErr}
+		}
+		return sqlImportResult{Skipped: skipped, Outcome: "partial", Engine: engine, Err: fmt.Errorf("%w (database contents changed despite error; partial writes remain)", baseErr)}
+	}
+	return sqlImportResult{Imported: count, Skipped: skipped, Outcome: "ok", Engine: engine}
 }

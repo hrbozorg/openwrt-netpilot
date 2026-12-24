@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -69,10 +72,17 @@ type CoAServerConfig struct {
 	AllowInsecureNoMsgAuth bool     // Explicit legacy opt-out for clients omitting Message-Authenticator.
 }
 
+// DefaultCoAShutdownTimeout bounds how long Close waits for an in-flight CoA callback.
+const DefaultCoAShutdownTimeout = 5 * time.Second
+
 // CoAServer listens for RFC 3576/5176 Disconnect & CoA packets over UDP.
 type CoAServer struct {
-	conn net.PacketConn
-	addr string
+	conn      net.PacketConn
+	addr      string
+	stopCh    chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Addr returns the bound UDP address (useful when binding port :0 in tests).
@@ -80,12 +90,67 @@ func (s *CoAServer) Addr() string {
 	return s.addr
 }
 
-// Close stops the listener.
-func (s *CoAServer) Close() error {
-	if s == nil || s.conn == nil {
+// Stop closes the UDP socket so no new CoA/Disconnect packets are accepted.
+// It is idempotent and does NOT wait for an in-flight callback; call Wait or Shutdown
+// before closing shared state such as the Store.
+func (s *CoAServer) Stop() error {
+	if s == nil {
 		return nil
 	}
-	return s.conn.Close()
+	s.closeOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+		if s.conn != nil {
+			if err := s.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				s.closeErr = err
+			}
+		}
+	})
+	return s.closeErr
+}
+
+// Wait blocks until serve() (including any currently executing callback) has exited,
+// or until timeout expires. If timeout <= 0, it waits indefinitely.
+func (s *CoAServer) Wait(timeout time.Duration) error {
+	if s == nil || s.done == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		<-s.done
+		return s.closeErr
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		return s.closeErr
+	case <-timer.C:
+		if s.closeErr != nil {
+			return fmt.Errorf("CoA shutdown timed out after %s waiting for in-flight callback (socket close err: %v)", timeout, s.closeErr)
+		}
+		return fmt.Errorf("CoA shutdown timed out after %s waiting for in-flight callback", timeout)
+	}
+}
+
+// Shutdown stops accepting new UDP requests and waits up to timeout for any active
+// CoA/Disconnect callback to finish. It is safe to call repeatedly.
+func (s *CoAServer) Shutdown(timeout time.Duration) error {
+	if s == nil {
+		return nil
+	}
+	stopErr := s.Stop()
+	waitErr := s.Wait(timeout)
+	if waitErr != nil {
+		return waitErr
+	}
+	return stopErr
+}
+
+// Close stops the listener and waits up to DefaultCoAShutdownTimeout for any active
+// callback to complete. Repeated calls are safe and idempotent.
+func (s *CoAServer) Close() error {
+	return s.Shutdown(DefaultCoAShutdownTimeout)
 }
 
 // StartCoAServer starts a strict pure-Go RFC 3576/5176 UDP listener allowing loopback sources only.
@@ -108,10 +173,18 @@ func StartCoAServerWithConfig(ctx context.Context, cfg CoAServerConfig, h CoAHan
 	if err != nil {
 		return nil, err
 	}
-	srv := &CoAServer{conn: pc, addr: pc.LocalAddr().String()}
+	srv := &CoAServer{
+		conn:   pc,
+		addr:   pc.LocalAddr().String(),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
 	go func() {
-		<-ctx.Done()
-		_ = pc.Close()
+		select {
+		case <-ctx.Done():
+			_ = srv.Stop()
+		case <-srv.stopCh:
+		}
 	}()
 	go srv.serve(ctx, sanitizeRadiusSecret(cfg.Secret), nets, cfg.AllowInsecureNoMsgAuth, h)
 	return srv, nil
@@ -170,13 +243,30 @@ func isAllowedRemote(remote net.Addr, allowed []*net.IPNet) bool {
 	return false
 }
 
+func (s *CoAServer) isStopping(ctx context.Context) bool {
+	if s.stopCh != nil {
+		select {
+		case <-s.stopCh:
+			return true
+		default:
+		}
+	}
+	return ctx.Err() != nil
+}
+
 func (s *CoAServer) serve(ctx context.Context, secret string, allowed []*net.IPNet, allowNoMsgAuth bool, h CoAHandlers) {
+	if s.done != nil {
+		defer close(s.done)
+	}
 	buf := make([]byte, 4096)
 	for {
+		if s.isStopping(ctx) {
+			return
+		}
 		_ = s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		n, remote, err := s.conn.ReadFrom(buf)
 		if err != nil {
-			if ctx.Err() != nil {
+			if s.isStopping(ctx) {
 				return
 			}
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -256,6 +346,9 @@ func (s *CoAServer) serve(ctx context.Context, secret string, allowed []*net.IPN
 			continue
 		}
 
+		if s.isStopping(ctx) {
+			return
+		}
 		req := parseCoARequest(attrs)
 		var res CoAResult
 		if req.ConflictError != "" {

@@ -128,13 +128,13 @@ func buildTSVQueryArgs(dialect, dbName, host string, port int, user, sql string)
 		if strings.TrimSpace(dbName) == "" {
 			return nil, "", fmt.Errorf("-db path is required for sqlite")
 		}
-		return []string{"-batch", "-noheader", "-separator", "\t", dbName, sql}, "", nil
+		return []string{"-bail", "-batch", "-noheader", "-separator", "\t", dbName, sql}, "", nil
 	case "mysql":
 		args, hint, err := buildSQLArgs(dialect, "", dbName, host, port, user)
 		if err != nil {
 			return nil, "", err
 		}
-		out := append([]string{"-N", "-B"}, args...)
+		out := append([]string{"-N"}, args...)
 		out = append(out, "-e", sql)
 		return out, hint, nil
 	case "postgresql":
