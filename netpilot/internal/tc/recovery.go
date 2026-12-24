@@ -15,12 +15,36 @@ import (
 const (
 	defaultRecoveryFilePath = "/etc/netpilot/data/tc-recovery.json"
 	recoveryRecordVersion   = 1
+	linuxIfNameMaxLen       = 15 // Linux IFNAMSIZ - 1
 )
 
 var (
 	recoveryMu       sync.Mutex
 	recoveryFilePath = defaultRecoveryFilePath
 )
+
+// isValidLinuxIfaceName validates persisted interface names against Linux IFNAMSIZ
+// and character safety rules without rejecting valid names (e.g. br-lan, eth0.2160, wg0, pppoe-wan).
+func isValidLinuxIfaceName(name string) bool {
+	if name == "" || len(name) > linuxIfNameMaxLen || name != strings.TrimSpace(name) {
+		return false
+	}
+	if name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' {
+			return false
+		}
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '_' && c != '-' && c != ':' && c != '@' {
+			return false
+		}
+	}
+	return true
+}
 
 // SetRecoveryFilePath overrides the durable TC recovery inventory location.
 // Passing an empty string restores the default path.
@@ -42,17 +66,99 @@ func currentRecoveryFilePath() string {
 }
 
 // ifaceOwnership records independent root vs ingress qdisc ownership and exact
-// NetPilot-created classes/filters so cleanup never destroys user-owned state.
+// NetPilot-created classes/filters (including per-IP and per-purpose allocations)
+// so updates and cleanup never overwrite or destroy user-owned state.
 type ifaceOwnership struct {
-	RootOwned      bool     `json:"root_owned,omitempty"`
-	IngressOwned   bool     `json:"ingress_owned,omitempty"`
-	RootClasses    []string `json:"root_classes,omitempty"`
-	RootFilters    []int    `json:"root_filters,omitempty"`
-	IngressFilters []int    `json:"ingress_filters,omitempty"`
+	RootOwned        bool              `json:"root_owned,omitempty"`
+	IngressOwned     bool              `json:"ingress_owned,omitempty"`
+	RootClasses      []string          `json:"root_classes,omitempty"`
+	RootFilters      []int             `json:"root_filters,omitempty"`
+	IngressFilters   []int             `json:"ingress_filters,omitempty"`
+	DefaultRootClass string            `json:"default_root_class,omitempty"`
+	IPRootClass      map[string]string `json:"ip_root_class,omitempty"`
+	IPRootFilter     map[string]int    `json:"ip_root_filter,omitempty"`
+	IPIngressFilter  map[string]int    `json:"ip_ingress_filter,omitempty"`
+	RootServicePrios map[string]int    `json:"root_service_prios,omitempty"`
+	IngServicePrios  map[string]int    `json:"ing_service_prios,omitempty"`
+	RootLANBypass    map[string]int    `json:"root_lan_bypass,omitempty"`
+	IngLANBypass     map[string]int    `json:"ing_lan_bypass,omitempty"`
 }
 
 func (o ifaceOwnership) empty() bool {
-	return !o.RootOwned && !o.IngressOwned && len(o.RootClasses) == 0 && len(o.RootFilters) == 0 && len(o.IngressFilters) == 0
+	return !o.RootOwned && !o.IngressOwned &&
+		len(o.RootClasses) == 0 && len(o.RootFilters) == 0 && len(o.IngressFilters) == 0 &&
+		o.DefaultRootClass == "" &&
+		len(o.IPRootClass) == 0 && len(o.IPRootFilter) == 0 && len(o.IPIngressFilter) == 0 &&
+		len(o.RootServicePrios) == 0 && len(o.IngServicePrios) == 0 &&
+		len(o.RootLANBypass) == 0 && len(o.IngLANBypass) == 0
+}
+
+func (o ifaceOwnership) ownedRootClassSet() map[string]bool {
+	out := map[string]bool{}
+	for _, c := range o.RootClasses {
+		if t := strings.ToLower(strings.TrimSpace(c)); t != "" {
+			out[t] = true
+		}
+	}
+	if o.DefaultRootClass != "" {
+		out[strings.ToLower(o.DefaultRootClass)] = true
+	}
+	for _, c := range o.IPRootClass {
+		if t := strings.ToLower(strings.TrimSpace(c)); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
+func (o ifaceOwnership) ownedRootPrioSet() map[int]bool {
+	out := map[int]bool{}
+	for _, p := range o.RootFilters {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	for _, p := range o.IPRootFilter {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	for _, p := range o.RootServicePrios {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	for _, p := range o.RootLANBypass {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+func (o ifaceOwnership) ownedIngressPrioSet() map[int]bool {
+	out := map[int]bool{}
+	for _, p := range o.IngressFilters {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	for _, p := range o.IPIngressFilter {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	for _, p := range o.IngServicePrios {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	for _, p := range o.IngLANBypass {
+		if p > 0 {
+			out[p] = true
+		}
+	}
+	return out
 }
 
 // recoveryRecord tracks per-interface root/ingress TC ownership so a fresh cleanup
@@ -66,18 +172,27 @@ type recoveryRecord struct {
 	UpdatedAt string                    `json:"updated_at"`
 }
 
+func validatePrioMap(m map[string]int, label, ifc string) error {
+	for k, p := range m {
+		if strings.TrimSpace(k) == "" || p <= 0 || p > 65535 {
+			return fmt.Errorf("invalid tc recovery record: invalid %s entry (%q -> %d) for %s", label, k, p, ifc)
+		}
+	}
+	return nil
+}
+
 func validateRecoveryRecord(rec recoveryRecord) error {
 	if rec.Version != recoveryRecordVersion {
 		return fmt.Errorf("unsupported tc recovery record version %d", rec.Version)
 	}
 	for _, ifc := range rec.Ifaces {
-		if strings.TrimSpace(ifc) == "" {
-			return errors.New("invalid tc recovery record: empty interface name")
+		if !isValidLinuxIfaceName(ifc) {
+			return fmt.Errorf("invalid tc recovery record: invalid interface name %q", ifc)
 		}
 	}
 	for ifc, ent := range rec.Entries {
-		if strings.TrimSpace(ifc) == "" {
-			return errors.New("invalid tc recovery record: empty entry interface name")
+		if !isValidLinuxIfaceName(ifc) {
+			return fmt.Errorf("invalid tc recovery record: invalid entry interface name %q", ifc)
 		}
 		for _, c := range ent.RootClasses {
 			if strings.TrimSpace(c) == "" {
@@ -85,14 +200,37 @@ func validateRecoveryRecord(rec recoveryRecord) error {
 			}
 		}
 		for _, p := range ent.RootFilters {
-			if p <= 0 {
+			if p <= 0 || p > 65535 {
 				return fmt.Errorf("invalid tc recovery record: invalid root filter prio %d for %s", p, ifc)
 			}
 		}
 		for _, p := range ent.IngressFilters {
-			if p <= 0 {
+			if p <= 0 || p > 65535 {
 				return fmt.Errorf("invalid tc recovery record: invalid ingress filter prio %d for %s", p, ifc)
 			}
+		}
+		for ip, cls := range ent.IPRootClass {
+			if strings.TrimSpace(ip) == "" || strings.TrimSpace(cls) == "" {
+				return fmt.Errorf("invalid tc recovery record: invalid ip_root_class (%q -> %q) for %s", ip, cls, ifc)
+			}
+		}
+		if err := validatePrioMap(ent.IPRootFilter, "ip_root_filter", ifc); err != nil {
+			return err
+		}
+		if err := validatePrioMap(ent.IPIngressFilter, "ip_ingress_filter", ifc); err != nil {
+			return err
+		}
+		if err := validatePrioMap(ent.RootServicePrios, "root_service_prios", ifc); err != nil {
+			return err
+		}
+		if err := validatePrioMap(ent.IngServicePrios, "ing_service_prios", ifc); err != nil {
+			return err
+		}
+		if err := validatePrioMap(ent.RootLANBypass, "root_lan_bypass", ifc); err != nil {
+			return err
+		}
+		if err := validatePrioMap(ent.IngLANBypass, "ing_lan_bypass", ifc); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -231,8 +369,30 @@ func mergeInts(existing, add []int) []int {
 	return out
 }
 
+func removeIntVal(list []int, target int) []int {
+	var out []int
+	for _, v := range list {
+		if v != target {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func removeStringVal(list []string, target string) []string {
+	var out []string
+	for _, s := range list {
+		if s != target {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func loadOwnedEntry(iface string) (ifaceOwnership, error) {
-	iface = strings.TrimSpace(iface)
+	if !isValidLinuxIfaceName(iface) {
+		return ifaceOwnership{}, fmt.Errorf("invalid Linux interface name %q", iface)
+	}
 	recoveryMu.Lock()
 	defer recoveryMu.Unlock()
 	rec, exists, err := loadRecoveryRecord(recoveryFilePath)
@@ -246,9 +406,8 @@ func loadOwnedEntry(iface string) (ifaceOwnership, error) {
 }
 
 func updateOwnedEntry(iface string, fn func(ent *ifaceOwnership)) error {
-	iface = strings.TrimSpace(iface)
-	if iface == "" {
-		return nil
+	if !isValidLinuxIfaceName(iface) {
+		return fmt.Errorf("invalid Linux interface name %q", iface)
 	}
 	recoveryMu.Lock()
 	defer recoveryMu.Unlock()
@@ -265,7 +424,17 @@ func updateOwnedEntry(iface string, fn func(ent *ifaceOwnership)) error {
 	}
 	ent := rec.Entries[iface]
 	fn(&ent)
-	rec.Entries[iface] = ent
+	if ent.empty() {
+		delete(rec.Entries, iface)
+		if len(rec.Entries) == 0 && len(rec.Ifaces) == 0 {
+			if exists {
+				return removeRecoveryRecord(path)
+			}
+			return nil
+		}
+	} else {
+		rec.Entries[iface] = ent
+	}
 	return saveRecoveryRecord(path, rec)
 }
 

@@ -413,3 +413,259 @@ exit 0
 		}
 	})
 }
+
+func TestTCCollisionSafeAllocationAndIfaceValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh stub commands required")
+	}
+
+	t.Run("foreign_filter_at_prio_20_survives_lan_bypass_sync", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedRoot("eth0"); err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "lan.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte("#!/bin/sh\necho \"$*\" >> "+logFile+"\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		portalSigMu.Lock()
+		limitLANTraffic = false
+		localSubnetsV4 = []string{"198.18.10.0/24"}
+		portalSigMu.Unlock()
+		defer func() {
+			portalSigMu.Lock()
+			localSubnetsV4 = nil
+			portalSigMu.Unlock()
+		}()
+
+		existing := "filter parent 1: protocol ip pref 20 u32 fh 801::800\n"
+		prios, err := syncTCLANSubnetBypassOnIface(tcStub, "eth0", "1:", true, existing)
+		if err != nil {
+			t.Fatalf("syncTCLANSubnetBypassOnIface failed: %v", err)
+		}
+		if len(prios) != 1 || prios[0] == 20 {
+			t.Fatalf("expected LAN bypass allocated away from foreign prio 20, got %v", prios)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "filter del") || strings.Contains(string(logged), "prio 20 ") {
+			t.Fatalf("foreign filter at prio 20 MUST NOT be deleted or replaced, log=%q", string(logged))
+		}
+	})
+
+	t.Run("foreign_root_filter_and_class_collision_avoided_during_download_limit", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedRoot("eth0"); err != nil {
+			t.Fatal(err)
+		}
+		if err := updateOwnedEntry("eth0", func(e *ifaceOwnership) {
+			e.DefaultRootClass = "1:999"
+			e.RootClasses = []string{"1:999"}
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		ip := "198.18.1.10"
+		collidingID := ipToClassID(ip)
+		collidingClass := strings.ToLower("1:" + strconvHex(collidingID))
+		collidingPrio := tcIPFilterMinPrio + collidingID
+
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "dl.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc htb 1: root refcnt 2 r2q 10 default 999"
+  exit 0
+fi
+if [ "$1" = "class" ] && [ "$2" = "show" ]; then
+  echo "class htb 1:999 root rate 1000Mbit ceil 1000Mbit"
+  echo "class htb `+collidingClass+` root rate 50Mbit ceil 50Mbit"
+  exit 0
+fi
+if [ "$1" = "filter" ] && [ "$2" = "show" ]; then
+  echo "filter parent 1: protocol ip pref `+strconvDec(collidingPrio)+` u32 fh 800::800"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCDownloadLimit(tcStub, "eth0", ip, 2048); err != nil {
+			t.Fatalf("applyTCDownloadLimit failed: %v", err)
+		}
+		ent, err := loadOwnedEntry("eth0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ent.IPRootClass[ip] == collidingClass {
+			t.Fatalf("foreign class %s was overwritten!", collidingClass)
+		}
+		if ent.IPRootFilter[ip] == collidingPrio {
+			t.Fatalf("foreign root filter prio %d was overwritten!", collidingPrio)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "filter del") {
+			t.Fatalf("must NOT run preemptive filter del on download limit, log=%q", string(logged))
+		}
+		if strings.Contains(string(logged), "classid "+collidingClass+" ") {
+			t.Fatalf("must NOT call class replace on foreign class %s, log=%q", collidingClass, string(logged))
+		}
+
+		// Updating the SAME owned IP MUST reuse the exact same persisted class ID & prio after cache clear (restart).
+		savedCls, savedPrio := ent.IPRootClass[ip], ent.IPRootFilter[ip]
+		InvalidateCache()
+		if err := applyTCDownloadLimit(tcStub, "eth0", ip, 4096); err != nil {
+			t.Fatalf("update of owned IP failed: %v", err)
+		}
+		ent2, err := loadOwnedEntry("eth0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ent2.IPRootClass[ip] != savedCls || ent2.IPRootFilter[ip] != savedPrio {
+			t.Fatalf("owned class/prio drifted across restart: got (%s,%d) want (%s,%d)", ent2.IPRootClass[ip], ent2.IPRootFilter[ip], savedCls, savedPrio)
+		}
+	})
+
+	t.Run("foreign_ingress_filter_collision_avoided_during_upload_limit", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedIngress("eth0"); err != nil {
+			t.Fatal(err)
+		}
+		ip := "198.18.1.20"
+		collidingPrio := tcIPFilterMinPrio + ipToClassID(ip)
+
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "ul.log")
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+echo "$*" >> `+logFile+`
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc ingress ffff: parent ffff:fff1 ----------------"
+  exit 0
+fi
+if [ "$1" = "filter" ] && [ "$2" = "show" ]; then
+  echo "filter parent ffff: protocol ip pref `+strconvDec(collidingPrio)+` u32 fh 800::800"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCUploadLimit(tcStub, "eth0", ip, 1024); err != nil {
+			t.Fatalf("applyTCUploadLimit failed: %v", err)
+		}
+		ent, err := loadOwnedEntry("eth0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ent.IPIngressFilter[ip] == collidingPrio {
+			t.Fatalf("foreign ingress filter prio %d was overwritten!", collidingPrio)
+		}
+		logged, _ := os.ReadFile(logFile)
+		if strings.Contains(string(logged), "filter del") {
+			t.Fatalf("must NOT run preemptive filter del on upload limit, log=%q", string(logged))
+		}
+	})
+
+	t.Run("foreign_default_class_1_999_refused", func(t *testing.T) {
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		if err := recordOwnedRoot("eth0"); err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		tcStub := filepath.Join(binDir, "tc")
+		if err := os.WriteFile(tcStub, []byte(`#!/bin/sh
+if [ "$1" = "qdisc" ] && [ "$2" = "show" ]; then
+  echo "qdisc htb 1: root refcnt 2 default 999"
+  exit 0
+fi
+if [ "$1" = "class" ] && [ "$2" = "show" ]; then
+  echo "class htb 1:999 root rate 100Mbit ceil 100Mbit"
+  exit 0
+fi
+exit 0
+`), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if err := applyTCDownloadLimit(tcStub, "eth0", "198.18.1.30", 512); err == nil || !strings.Contains(err.Error(), "foreign HTB class 1:999") {
+			t.Fatalf("expected refusal on foreign 1:999 class, got %v", err)
+		}
+	})
+
+	t.Run("priority_exhaustion_fails_without_modifying_filters", func(t *testing.T) {
+		occupied := map[int]bool{100: true, 101: true}
+		if p, err := allocateSafePrio(occupied, nil, 100, 100, 101, 0, -1); err == nil {
+			t.Fatalf("expected exhaustion error, got prio %d", p)
+		}
+	})
+
+	t.Run("linux_iface_name_validation_accepts_valid_and_rejects_invalid", func(t *testing.T) {
+		for _, ok := range []string{"br-lan", "eth0.2160", "wg0", "pppoe-wan", "veth0@if12", "wlan0_ap"} {
+			if !isValidLinuxIfaceName(ok) {
+				t.Fatalf("expected valid Linux iface name accepted: %q", ok)
+			}
+		}
+		for _, bad := range []string{"", " ", "br-lan ", "very-long-interface-name", "../eth0", "eth0/1", "eth\x00", "eth\n0", ".", ".."} {
+			if isValidLinuxIfaceName(bad) {
+				t.Fatalf("expected invalid Linux iface name rejected: %q", bad)
+			}
+		}
+		// Corrupt record containing invalid interface name must fail closed without rewriting.
+		recPath := filepath.Join(t.TempDir(), "tc-recovery.json")
+		SetRecoveryFilePath(recPath)
+		defer SetRecoveryFilePath("")
+		raw := `{"version":1,"entries":{"../bad":{"root_owned":true}},"updated_at":"2026-12-24T00:00:00Z"}`
+		if err := os.WriteFile(recPath, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := loadRecoveryRecord(recPath); err == nil {
+			t.Fatal("expected invalid persisted iface name rejected")
+		}
+		if after, _ := os.ReadFile(recPath); string(after) != raw {
+			t.Fatalf("invalid recovery file must NOT be silently rewritten, got %q", string(after))
+		}
+	})
+}
+
+func strconvHex(v int) string {
+	const digits = "0123456789abcdef"
+	if v == 0 {
+		return "0"
+	}
+	var buf [16]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = digits[v&0xf]
+		v >>= 4
+	}
+	return string(buf[i:])
+}
+
+func strconvDec(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}

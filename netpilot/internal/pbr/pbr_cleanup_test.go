@@ -264,8 +264,8 @@ func TestApplyClientRouteAbortsOnRecoveryMarkerFailure(t *testing.T) {
 	writeStub(t, bin, "sysctl", `echo "sysctl $*" >> `+mutLog+`; exit 0`)
 	t.Setenv("PATH", bin)
 
-	// Down interface (nonexistent name) + killSwitch=true MUST abort before ANY mutation.
-	err := ApplyClientRouteWithMAC("198.18.20.10", "02:aa:bb:cc:dd:10", "nonexistent-vpn0", true, []string{"br-lan"})
+	// Down interface (nonexistent name, valid <=15 char Linux ifname) + killSwitch=true MUST abort before ANY mutation.
+	err := ApplyClientRouteWithMAC("198.18.20.10", "02:aa:bb:cc:dd:10", "absent-vpn0", true, []string{"br-lan"})
 	if err == nil {
 		t.Fatal("expected ApplyClientRouteWithMAC to abort when recovery marker is corrupt")
 	}
@@ -280,7 +280,7 @@ func TestApplyClientRouteAbortsOnRecoveryMarkerFailure(t *testing.T) {
 	mu.Lock()
 	pbrChainsSig = ""
 	mu.Unlock()
-	if err := ApplyClientRouteWithMAC("198.18.20.10", "02:aa:bb:cc:dd:10", "nonexistent-vpn0", true, []string{"br-lan"}); err != nil {
+	if err := ApplyClientRouteWithMAC("198.18.20.10", "02:aa:bb:cc:dd:10", "absent-vpn0", true, []string{"br-lan"}); err != nil {
 		t.Fatalf("expected normal kill-switch setup to succeed with healthy recovery path, got %v", err)
 	}
 	rec, exists, rErr := loadRecoveryRecord(recPath)
@@ -387,6 +387,19 @@ func TestValidateRecoveryRecordRejectsArbitraryTableID(t *testing.T) {
 	}
 	if err := validateRecoveryRecord(recoveryRecord{Version: 1, DevTables: map[string]int{"wg0": 201, "tun0": 201}}); err == nil {
 		t.Fatal("expected duplicate dev_tables mapping rejected")
+	}
+	for _, ok := range []string{"br-lan", "eth0.2160", "wg0", "pppoe-wan"} {
+		if !isValidLinuxIfaceName(ok) {
+			t.Fatalf("expected valid Linux iface name accepted: %q", ok)
+		}
+	}
+	for _, bad := range []string{"", "too-long-interface-name", "../wg0", "wg0/1", "wg\n0", "wg\x00", ".", ".."} {
+		if err := validateRecoveryRecord(recoveryRecord{Version: 1, DevTables: map[string]int{bad: 201}}); err == nil {
+			t.Fatalf("expected invalid iface name %q rejected in dev_tables", bad)
+		}
+		if err := validateRecoveryRecord(recoveryRecord{Version: 1, OrigRPFilter: map[string]string{bad: "1"}}); err == nil {
+			t.Fatalf("expected invalid iface name %q rejected in orig_rp_filter", bad)
+		}
 	}
 }
 

@@ -72,13 +72,38 @@ func parseNetPilotTableID(raw string) (int, bool) {
 	return tid, true
 }
 
+const linuxIfNameMaxLen = 15 // Linux IFNAMSIZ - 1
+
+// isValidLinuxIfaceName validates persisted interface names against Linux IFNAMSIZ
+// and character safety rules without rejecting valid names (e.g. br-lan, eth0.2160, wg0, pppoe-wan).
+func isValidLinuxIfaceName(name string) bool {
+	if name == "" || len(name) > linuxIfNameMaxLen || name != strings.TrimSpace(name) {
+		return false
+	}
+	if name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' {
+			return false
+		}
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '_' && c != '-' && c != ':' && c != '@' {
+			return false
+		}
+	}
+	return true
+}
+
 func validateRecoveryRecord(rec recoveryRecord) error {
 	if rec.Version != recoveryRecordVersion {
 		return fmt.Errorf("unsupported pbr recovery record version %d", rec.Version)
 	}
 	for dev, val := range rec.OrigRPFilter {
-		if strings.TrimSpace(dev) == "" {
-			return errors.New("invalid pbr recovery record: empty interface name")
+		if !isValidLinuxIfaceName(dev) {
+			return fmt.Errorf("invalid pbr recovery record: invalid interface name %q", dev)
 		}
 		if !isValidRPFilterValue(val) {
 			return fmt.Errorf("invalid pbr recovery record: rp_filter value %q for %s", val, dev)
@@ -91,8 +116,8 @@ func validateRecoveryRecord(rec recoveryRecord) error {
 	}
 	seenDevTable := map[int]string{}
 	for dev, tid := range rec.DevTables {
-		if strings.TrimSpace(dev) == "" {
-			return errors.New("invalid pbr recovery record: empty dev_tables interface name")
+		if !isValidLinuxIfaceName(dev) {
+			return fmt.Errorf("invalid pbr recovery record: invalid dev_tables interface name %q", dev)
 		}
 		if !isValidNetPilotTableID(tid) {
 			return fmt.Errorf("invalid pbr recovery record: dev_tables[%s]=%d outside NetPilot range (%d-%d, excl. 253-255)", dev, tid, baseTable+1, baseTable+90)

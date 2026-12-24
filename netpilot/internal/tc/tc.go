@@ -26,14 +26,24 @@ var (
 	blockedCache    = map[string]string{}
 
 	nftHandleRe = regexp.MustCompile(`# handle (\d+)`)
-	tcPrefRe    = regexp.MustCompile(`\bpref\s+(\d+)\b`)
+	tcPrefRe    = regexp.MustCompile(`\b(?:pref|prio)\s+(\d+)\b`)
+	tcClassRe   = regexp.MustCompile(`\bclass\s+htb\s+(1:[0-9a-fA-F]+)\b`)
 	acctDLRe    = regexp.MustCompile(`packets \d+ bytes (\d+) comment "np_dl_([^"]+)"`)
 	acctULRe    = regexp.MustCompile(`packets \d+ bytes (\d+) comment "np_ul_([^"]+)"`)
 )
 
 const (
-	tcLANBypassMinPrio = 20
-	tcLANBypassMaxPrio = 49
+	tcServiceBypassMinPrio = 10
+	tcServiceBypassMaxPrio = 19
+	tcLANBypassMinPrio     = 20
+	tcLANBypassMaxPrio     = 49
+	tcBypassFallbackMin    = 50
+	tcBypassFallbackMax    = 99
+)
+
+var (
+	tcIPFilterMinPrio = 100
+	tcIPFilterMaxPrio = 65534
 )
 
 // InvalidateCache clears in-memory table, policy, allow/block, and shaping caches
@@ -205,6 +215,75 @@ func hasAnyNonEmptyLine(out string) bool {
 	return false
 }
 
+// extractAllFilterPrios parses all occupied filter priorities from `tc filter show`.
+func extractAllFilterPrios(filterShowOut string) map[int]bool {
+	out := map[int]bool{}
+	for _, m := range tcPrefRe.FindAllStringSubmatch(filterShowOut, -1) {
+		if len(m) != 2 {
+			continue
+		}
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 65535 {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// extractAllClassIDs parses all occupied HTB 1:xxx class IDs (lowercased) from `tc class show`.
+func extractAllClassIDs(classShowOut string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range tcClassRe.FindAllStringSubmatch(classShowOut, -1) {
+		if len(m) == 2 {
+			out[strings.ToLower(m[1])] = true
+		}
+	}
+	return out
+}
+
+// allocateSafePrio selects a priority in [minPrio, maxPrio] (falling back to optional
+// fallback [fbMin, fbMax] when fbMax >= fbMin) that is not occupied by any foreign filter
+// and not already owned by another NetPilot artifact.
+func allocateSafePrio(occupied, owned map[int]bool, preferred, minPrio, maxPrio, fbMin, fbMax int) (int, error) {
+	isFree := func(p int) bool {
+		return p > 0 && p <= 65535 && !occupied[p] && !owned[p]
+	}
+	if preferred >= minPrio && preferred <= maxPrio && isFree(preferred) {
+		return preferred, nil
+	}
+	for p := minPrio; p <= maxPrio; p++ {
+		if isFree(p) {
+			return p, nil
+		}
+	}
+	if fbMax >= fbMin && fbMin > 0 {
+		for p := fbMin; p <= fbMax; p++ {
+			if isFree(p) {
+				return p, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("no free TC filter priority available in range %d-%d", minPrio, maxPrio)
+}
+
+// allocateSafeClassID selects an HTB 1:xxx class ID that is not occupied by any foreign
+// class and not already owned by another NetPilot IP.
+func allocateSafeClassID(occupied, owned map[string]bool, preferred int) (string, error) {
+	cand := strings.ToLower(fmt.Sprintf("1:%x", preferred))
+	if preferred >= 2 && preferred < 0xffff && preferred != 0x999 && !occupied[cand] && !owned[cand] {
+		return cand, nil
+	}
+	for id := 2; id < 0xffff; id++ {
+		if id == 0x999 {
+			continue
+		}
+		c := fmt.Sprintf("1:%x", id)
+		if !occupied[c] && !owned[c] {
+			return c, nil
+		}
+	}
+	return "", errors.New("no free TC HTB class ID available under root 1:")
+}
+
 func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
 	ent, err := loadOwnedEntry(iface)
 	if err != nil {
@@ -225,23 +304,94 @@ func applyTCDownloadLimit(tcBin, iface, ip string, downKbps int) error {
 		if err := recordOwnedRoot(iface); err != nil {
 			return fmt.Errorf("persist tc root ownership (%s): %w", iface, err)
 		}
+		ent.RootOwned = true
+	}
+
+	cOut, cErr := exec.Command(tcBin, "class", "show", "dev", iface).CombinedOutput()
+	if cErr != nil {
+		return fmt.Errorf("tc class show dev %s: %w (%s)", iface, cErr, strings.TrimSpace(string(cOut)))
+	}
+	fOut, fErr := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "1:").CombinedOutput()
+	if fErr != nil {
+		return fmt.Errorf("tc filter show dev %s parent 1:: %w (%s)", iface, fErr, strings.TrimSpace(string(fOut)))
+	}
+	occupiedClasses := extractAllClassIDs(string(cOut))
+	occupiedPrios := extractAllFilterPrios(string(fOut))
+
+	// Default class 1:999 collision check: NEVER overwrite a foreign 1:999 class.
+	if occupiedClasses["1:999"] && strings.ToLower(ent.DefaultRootClass) != "1:999" {
+		return fmt.Errorf("refusing to overwrite foreign HTB class 1:999 on %s", iface)
+	}
+	if ent.DefaultRootClass == "" {
+		if err := updateOwnedEntry(iface, func(e *ifaceOwnership) {
+			e.DefaultRootClass = "1:999"
+			e.RootClasses = mergeStrings(e.RootClasses, []string{"1:999"})
+		}); err != nil {
+			return fmt.Errorf("persist tc default class ownership (%s): %w", iface, err)
+		}
+		ent.DefaultRootClass = "1:999"
 	}
 	if out, err := exec.Command(tcBin, "class", "replace", "dev", iface, "parent", "1:", "classid", "1:999",
 		"htb", "rate", "1000mbit", "ceil", "1000mbit").CombinedOutput(); err != nil {
 		return fmt.Errorf("tc class replace default 1:999: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	bypassPrios := ensureTCLocalBypass(iface)
-	classID := ipToClassID(ip)
-	classHex := fmt.Sprintf("1:%x", classID)
-	prio := 100 + classID
-	if err := recordRootArtifacts(iface, []string{"1:999", classHex}, append(bypassPrios, prio)); err != nil {
+	occupiedClasses["1:999"] = true
+
+	if _, bErr := ensureTCLocalBypass(iface); bErr != nil {
+		return fmt.Errorf("ensure tc local bypass (%s): %w", iface, bErr)
+	}
+
+	// Reload ownership entry after bypass filters may have claimed priorities.
+	ent, err = loadOwnedEntry(iface)
+	if err != nil {
+		return fmt.Errorf("reload tc ownership (%s): %w", iface, err)
+	}
+	ownedClasses := ent.ownedRootClassSet()
+	ownedPrios := ent.ownedRootPrioSet()
+
+	classHex := strings.ToLower(ent.IPRootClass[ip])
+	if classHex == "" {
+		classHex, err = allocateSafeClassID(occupiedClasses, ownedClasses, ipToClassID(ip))
+		if err != nil {
+			return fmt.Errorf("allocate tc root class (%s, %s): %w", iface, ip, err)
+		}
+	}
+	prio := ent.IPRootFilter[ip]
+	if prio == 0 {
+		// Refresh filter list after bypass updates so newly created bypass prios are seen.
+		if rfOut, rfErr := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "1:").CombinedOutput(); rfErr == nil {
+			occupiedPrios = extractAllFilterPrios(string(rfOut))
+		}
+		preferred := tcIPFilterMinPrio + ipToClassID(ip)
+		if preferred > tcIPFilterMaxPrio {
+			preferred = tcIPFilterMinPrio
+		}
+		prio, err = allocateSafePrio(occupiedPrios, ownedPrios, preferred, tcIPFilterMinPrio, tcIPFilterMaxPrio, 0, -1)
+		if err != nil {
+			return fmt.Errorf("allocate tc root filter priority (%s, %s): %w", iface, ip, err)
+		}
+	}
+
+	// Persist selected class ID and filter priority BEFORE applying kernel mutations.
+	if err := updateOwnedEntry(iface, func(e *ifaceOwnership) {
+		if e.IPRootClass == nil {
+			e.IPRootClass = map[string]string{}
+		}
+		if e.IPRootFilter == nil {
+			e.IPRootFilter = map[string]int{}
+		}
+		e.IPRootClass[ip] = classHex
+		e.IPRootFilter[ip] = prio
+		e.RootClasses = mergeStrings(e.RootClasses, []string{"1:999", classHex})
+		e.RootFilters = mergeInts(e.RootFilters, []int{prio})
+	}); err != nil {
 		return fmt.Errorf("persist tc root artifacts (%s): %w", iface, err)
 	}
+
 	if out, err := exec.Command(tcBin, "class", "replace", "dev", iface, "parent", "1:", "classid", classHex,
 		"htb", "rate", fmt.Sprintf("%dkbit", downKbps), "ceil", fmt.Sprintf("%dkbit", downKbps)).CombinedOutput(); err != nil {
 		return fmt.Errorf("tc class replace: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	_ = exec.Command(tcBin, "filter", "del", "dev", iface, "protocol", "ip", "parent", "1:", "prio", fmt.Sprintf("%d", prio)).Run()
 	if out, err := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", fmt.Sprintf("%d", prio),
 		"u32", "match", "ip", "dst", ip+"/32", "flowid", classHex).CombinedOutput(); err != nil {
 		return fmt.Errorf("tc filter replace: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -268,18 +418,51 @@ func applyTCUploadLimit(tcBin, iface, ip string, upKbps int) error {
 		if err := recordOwnedIngress(iface); err != nil {
 			return fmt.Errorf("persist tc ingress ownership (%s): %w", iface, err)
 		}
+		ent.IngressOwned = true
 	}
-	bypassPrios := ensureTCIngressLocalBypass(iface)
-	classID := ipToClassID(ip)
-	prio := 100 + classID
-	if err := recordIngressArtifacts(iface, append(bypassPrios, prio)); err != nil {
+
+	if _, bErr := ensureTCIngressLocalBypass(iface); bErr != nil {
+		return fmt.Errorf("ensure tc ingress local bypass (%s): %w", iface, bErr)
+	}
+
+	ent, err = loadOwnedEntry(iface)
+	if err != nil {
+		return fmt.Errorf("reload tc ownership (%s): %w", iface, err)
+	}
+	ownedPrios := ent.ownedIngressPrioSet()
+
+	fOut, fErr := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "ffff:").CombinedOutput()
+	if fErr != nil {
+		return fmt.Errorf("tc filter show dev %s parent ffff:: %w (%s)", iface, fErr, strings.TrimSpace(string(fOut)))
+	}
+	occupiedPrios := extractAllFilterPrios(string(fOut))
+
+	prio := ent.IPIngressFilter[ip]
+	if prio == 0 {
+		preferred := tcIPFilterMinPrio + ipToClassID(ip)
+		if preferred > tcIPFilterMaxPrio {
+			preferred = tcIPFilterMinPrio
+		}
+		prio, err = allocateSafePrio(occupiedPrios, ownedPrios, preferred, tcIPFilterMinPrio, tcIPFilterMaxPrio, 0, -1)
+		if err != nil {
+			return fmt.Errorf("allocate tc ingress filter priority (%s, %s): %w", iface, ip, err)
+		}
+	}
+
+	if err := updateOwnedEntry(iface, func(e *ifaceOwnership) {
+		if e.IPIngressFilter == nil {
+			e.IPIngressFilter = map[string]int{}
+		}
+		e.IPIngressFilter[ip] = prio
+		e.IngressFilters = mergeInts(e.IngressFilters, []int{prio})
+	}); err != nil {
 		return fmt.Errorf("persist tc ingress artifacts (%s): %w", iface, err)
 	}
+
 	burstKB := upKbps / 8
 	if burstKB < 32 {
 		burstKB = 32
 	}
-	_ = exec.Command(tcBin, "filter", "del", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", fmt.Sprintf("%d", prio)).Run()
 	if out, err := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", fmt.Sprintf("%d", prio),
 		"u32", "match", "ip", "src", ip+"/32", "police", "rate", fmt.Sprintf("%dkbit", upKbps),
 		"burst", fmt.Sprintf("%dk", burstKB), "drop", "flowid", ":1").CombinedOutput(); err != nil {
@@ -288,65 +471,183 @@ func applyTCUploadLimit(tcBin, iface, ip string, upKbps int) error {
 	return nil
 }
 
+// removeTCDownloadLimit removes ONLY the durably recorded NetPilot root filter and class for ip.
 func removeTCDownloadLimit(tcBin, iface, ip string) {
-	classID := ipToClassID(ip)
-	prio := 100 + classID
-	_ = exec.Command(tcBin, "filter", "del", "dev", iface, "protocol", "ip", "parent", "1:", "prio", fmt.Sprintf("%d", prio)).Run()
-	_ = exec.Command(tcBin, "class", "del", "dev", iface, "classid", fmt.Sprintf("1:%x", classID)).Run()
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return
+	}
+	prio := ent.IPRootFilter[ip]
+	cls := ent.IPRootClass[ip]
+	if prio == 0 && cls == "" {
+		return
+	}
+	filterCleared := prio == 0
+	if prio > 0 {
+		if out, err := exec.Command(tcBin, "filter", "del", "dev", iface, "protocol", "ip", "parent", "1:", "prio", strconv.Itoa(prio)).CombinedOutput(); err == nil || isTCAbsentErr(out, err) {
+			filterCleared = true
+		}
+	}
+	classCleared := cls == ""
+	if cls != "" && cls != "1:999" {
+		if out, err := exec.Command(tcBin, "class", "del", "dev", iface, "classid", cls).CombinedOutput(); err == nil || isTCAbsentErr(out, err) {
+			classCleared = true
+		}
+	}
+	_ = updateOwnedEntry(iface, func(e *ifaceOwnership) {
+		if filterCleared && prio > 0 {
+			delete(e.IPRootFilter, ip)
+			e.RootFilters = removeIntVal(e.RootFilters, prio)
+		}
+		if classCleared && cls != "" && cls != "1:999" {
+			delete(e.IPRootClass, ip)
+			e.RootClasses = removeStringVal(e.RootClasses, cls)
+		}
+	})
 }
 
+// removeTCUploadLimit removes ONLY the durably recorded NetPilot ingress filter for ip.
 func removeTCUploadLimit(tcBin, iface, ip string) {
-	classID := ipToClassID(ip)
-	prio := 100 + classID
-	_ = exec.Command(tcBin, "filter", "del", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", fmt.Sprintf("%d", prio)).Run()
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return
+	}
+	prio := ent.IPIngressFilter[ip]
+	if prio == 0 {
+		return
+	}
+	if out, err := exec.Command(tcBin, "filter", "del", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", strconv.Itoa(prio)).CombinedOutput(); err == nil || isTCAbsentErr(out, err) {
+		_ = updateOwnedEntry(iface, func(e *ifaceOwnership) {
+			delete(e.IPIngressFilter, ip)
+			e.IngressFilters = removeIntVal(e.IngressFilters, prio)
+		})
+	}
 }
 
 var localServicePorts = []string{"445", "139", "138", "137", "2049", "111"}
 
 // ensureTCLocalBypass keeps Samba/NFS downloads and (by default) LAN-to-LAN downloads
-// from being throttled by HTB egress classes.
-func ensureTCLocalBypass(iface string) []int {
+// from being throttled by HTB egress classes without overwriting foreign filters.
+func ensureTCLocalBypass(iface string) ([]int, error) {
 	tcBin, err := exec.LookPath("tc")
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var prios []int
-	out, _ := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "1:").Output()
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return nil, err
+	}
+	out, fErr := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "1:").CombinedOutput()
+	if fErr != nil {
+		return nil, fmt.Errorf("tc filter show dev %s parent 1:: %w", iface, fErr)
+	}
 	outStr := string(out)
-	if !strings.Contains(outStr, "pref 10 ") {
-		for i, port := range localServicePorts {
-			p := 10 + i
-			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", fmt.Sprintf("%d", p),
-				"u32", "match", "ip", "sport", port, "0xffff", "flowid", "1:999").Run(); err == nil {
-				prios = append(prios, p)
+	occupied := extractAllFilterPrios(outStr)
+	owned := ent.ownedRootPrioSet()
+
+	var prios []int
+	newPorts := map[string]int{}
+	for i, port := range localServicePorts {
+		if existing, ok := ent.RootServicePrios[port]; ok {
+			prios = append(prios, existing)
+			continue
+		}
+		p, aErr := allocateSafePrio(occupied, owned, tcServiceBypassMinPrio+i, tcServiceBypassMinPrio, tcServiceBypassMaxPrio, tcBypassFallbackMin, tcBypassFallbackMax)
+		if aErr != nil {
+			return nil, fmt.Errorf("allocate root service bypass prio for port %s: %w", port, aErr)
+		}
+		newPorts[port] = p
+		occupied[p] = true
+		owned[p] = true
+		prios = append(prios, p)
+	}
+	if len(newPorts) > 0 {
+		if err := updateOwnedEntry(iface, func(e *ifaceOwnership) {
+			if e.RootServicePrios == nil {
+				e.RootServicePrios = map[string]int{}
+			}
+			for port, p := range newPorts {
+				e.RootServicePrios[port] = p
+				e.RootFilters = mergeInts(e.RootFilters, []int{p})
+			}
+		}); err != nil {
+			return nil, err
+		}
+		for port, p := range newPorts {
+			if fOut, err := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", strconv.Itoa(p),
+				"u32", "match", "ip", "sport", port, "0xffff", "flowid", "1:999").CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("tc service bypass filter port %s prio %d: %w (%s)", port, p, err, strings.TrimSpace(string(fOut)))
 			}
 		}
 	}
-	prios = append(prios, syncTCLANSubnetBypassOnIface(tcBin, iface, "1:", true, outStr)...)
-	return prios
+	lanPrios, lanErr := syncTCLANSubnetBypassOnIface(tcBin, iface, "1:", true, outStr)
+	if lanErr != nil {
+		return nil, lanErr
+	}
+	prios = append(prios, lanPrios...)
+	return prios, nil
 }
 
 // ensureTCIngressLocalBypass keeps Samba/NFS uploads and (by default) LAN-to-LAN uploads
-// from being throttled by ingress policing.
-func ensureTCIngressLocalBypass(iface string) []int {
+// from being throttled by ingress policing without overwriting foreign filters.
+func ensureTCIngressLocalBypass(iface string) ([]int, error) {
 	tcBin, err := exec.LookPath("tc")
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var prios []int
-	out, _ := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "ffff:").Output()
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return nil, err
+	}
+	out, fErr := exec.Command(tcBin, "filter", "show", "dev", iface, "parent", "ffff:").CombinedOutput()
+	if fErr != nil {
+		return nil, fmt.Errorf("tc filter show dev %s parent ffff:: %w", iface, fErr)
+	}
 	outStr := string(out)
-	if !strings.Contains(outStr, "pref 10 ") {
-		for i, port := range localServicePorts {
-			p := 10 + i
-			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", fmt.Sprintf("%d", p),
-				"u32", "match", "ip", "dport", port, "0xffff", "action", "ok").Run(); err == nil {
-				prios = append(prios, p)
+	occupied := extractAllFilterPrios(outStr)
+	owned := ent.ownedIngressPrioSet()
+
+	var prios []int
+	newPorts := map[string]int{}
+	for i, port := range localServicePorts {
+		if existing, ok := ent.IngServicePrios[port]; ok {
+			prios = append(prios, existing)
+			continue
+		}
+		p, aErr := allocateSafePrio(occupied, owned, tcServiceBypassMinPrio+i, tcServiceBypassMinPrio, tcServiceBypassMaxPrio, tcBypassFallbackMin, tcBypassFallbackMax)
+		if aErr != nil {
+			return nil, fmt.Errorf("allocate ingress service bypass prio for port %s: %w", port, aErr)
+		}
+		newPorts[port] = p
+		occupied[p] = true
+		owned[p] = true
+		prios = append(prios, p)
+	}
+	if len(newPorts) > 0 {
+		if err := updateOwnedEntry(iface, func(e *ifaceOwnership) {
+			if e.IngServicePrios == nil {
+				e.IngServicePrios = map[string]int{}
+			}
+			for port, p := range newPorts {
+				e.IngServicePrios[port] = p
+				e.IngressFilters = mergeInts(e.IngressFilters, []int{p})
+			}
+		}); err != nil {
+			return nil, err
+		}
+		for port, p := range newPorts {
+			if fOut, err := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", strconv.Itoa(p),
+				"u32", "match", "ip", "dport", port, "0xffff", "action", "ok").CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("tc ingress service bypass filter port %s prio %d: %w (%s)", port, p, err, strings.TrimSpace(string(fOut)))
 			}
 		}
 	}
-	prios = append(prios, syncTCLANSubnetBypassOnIface(tcBin, iface, "ffff:", false, outStr)...)
-	return prios
+	lanPrios, lanErr := syncTCLANSubnetBypassOnIface(tcBin, iface, "ffff:", false, outStr)
+	if lanErr != nil {
+		return nil, lanErr
+	}
+	prios = append(prios, lanPrios...)
+	return prios, nil
 }
 
 // ExtractTCBypassPrefs extracts unique u32 filter priority values in [minPref, maxPref] from `tc filter show`.
@@ -367,41 +668,120 @@ func ExtractTCBypassPrefs(filterOut string, minPref, maxPref int) []string {
 	return out
 }
 
-func syncTCLANSubnetBypassOnIface(tcBin, iface, parent string, isEgress bool, existingFilterOut string) []int {
+// syncTCLANSubnetBypassOnIface synchronizes ONLY NetPilot's durably owned LAN bypass filters.
+// Foreign filters in priorities 20-49 (or any other range) are NEVER deleted or overwritten.
+func syncTCLANSubnetBypassOnIface(tcBin, iface, parent string, isEgress bool, existingFilterOut string) ([]int, error) {
 	portalSigMu.Lock()
 	limitLAN := limitLANTraffic
 	cidrs := append([]string(nil), localSubnetsV4...)
 	portalSigMu.Unlock()
 
-	for _, pref := range ExtractTCBypassPrefs(existingFilterOut, tcLANBypassMinPrio, tcLANBypassMaxPrio) {
-		_ = exec.Command(tcBin, "filter", "del", "dev", iface, "parent", parent, "protocol", "ip", "prio", pref).Run()
+	ent, err := loadOwnedEntry(iface)
+	if err != nil {
+		return nil, err
+	}
+	var ownedMap map[string]int
+	var ownedAll map[int]bool
+	if isEgress {
+		ownedMap = ent.RootLANBypass
+		ownedAll = ent.ownedRootPrioSet()
+	} else {
+		ownedMap = ent.IngLANBypass
+		ownedAll = ent.ownedIngressPrioSet()
+	}
+
+	desiredSet := map[string]bool{}
+	if !limitLAN {
+		for _, cidr := range cidrs {
+			desiredSet[cidr] = true
+		}
+	}
+
+	// Delete ONLY durably owned LAN bypass filters that are no longer desired.
+	var removedCIDRs []string
+	for cidr, p := range ownedMap {
+		if desiredSet[cidr] {
+			continue
+		}
+		if dOut, dErr := exec.Command(tcBin, "filter", "del", "dev", iface, "parent", parent, "protocol", "ip", "prio", strconv.Itoa(p)).CombinedOutput(); dErr == nil || isTCAbsentErr(dOut, dErr) {
+			removedCIDRs = append(removedCIDRs, cidr)
+			delete(ownedAll, p)
+		} else {
+			return nil, fmt.Errorf("tc filter del owned LAN bypass %s prio %d: %w (%s)", cidr, p, dErr, strings.TrimSpace(string(dOut)))
+		}
+	}
+	if len(removedCIDRs) > 0 {
+		_ = updateOwnedEntry(iface, func(e *ifaceOwnership) {
+			for _, cidr := range removedCIDRs {
+				if isEgress {
+					p := e.RootLANBypass[cidr]
+					delete(e.RootLANBypass, cidr)
+					e.RootFilters = removeIntVal(e.RootFilters, p)
+				} else {
+					p := e.IngLANBypass[cidr]
+					delete(e.IngLANBypass, cidr)
+					e.IngressFilters = removeIntVal(e.IngressFilters, p)
+				}
+			}
+		})
 	}
 	if limitLAN {
-		return nil
+		return nil, nil
 	}
+
+	occupied := extractAllFilterPrios(existingFilterOut)
 	var prios []int
-	maxN := tcLANBypassMaxPrio - tcLANBypassMinPrio + 1
+	newEntries := map[string]int{}
 	for i, cidr := range cidrs {
-		if i >= maxN {
-			break
+		if existing, ok := ownedMap[cidr]; ok {
+			prios = append(prios, existing)
+			continue
 		}
-		p := tcLANBypassMinPrio + i
-		prio := strconv.Itoa(p)
-		if isEgress {
-			// Download toward client: bypass HTB cap when source is another LAN IP/subnet.
-			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", prio,
-				"u32", "match", "ip", "src", cidr, "flowid", "1:999").Run(); err == nil {
-				prios = append(prios, p)
+		p, aErr := allocateSafePrio(occupied, ownedAll, tcLANBypassMinPrio+i, tcLANBypassMinPrio, tcLANBypassMaxPrio, tcBypassFallbackMin, tcBypassFallbackMax)
+		if aErr != nil {
+			return nil, fmt.Errorf("allocate LAN bypass prio for %s: %w", cidr, aErr)
+		}
+		newEntries[cidr] = p
+		occupied[p] = true
+		ownedAll[p] = true
+		prios = append(prios, p)
+	}
+	if len(newEntries) > 0 {
+		if err := updateOwnedEntry(iface, func(e *ifaceOwnership) {
+			for cidr, p := range newEntries {
+				if isEgress {
+					if e.RootLANBypass == nil {
+						e.RootLANBypass = map[string]int{}
+					}
+					e.RootLANBypass[cidr] = p
+					e.RootFilters = mergeInts(e.RootFilters, []int{p})
+				} else {
+					if e.IngLANBypass == nil {
+						e.IngLANBypass = map[string]int{}
+					}
+					e.IngLANBypass[cidr] = p
+					e.IngressFilters = mergeInts(e.IngressFilters, []int{p})
+				}
 			}
-		} else {
-			// Upload from client: bypass ingress police when destination is another LAN IP/subnet.
-			if err := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", prio,
-				"u32", "match", "ip", "dst", cidr, "action", "ok").Run(); err == nil {
-				prios = append(prios, p)
+		}); err != nil {
+			return nil, err
+		}
+		for cidr, p := range newEntries {
+			prio := strconv.Itoa(p)
+			if isEgress {
+				if fOut, fErr := exec.Command(tcBin, "filter", "replace", "dev", iface, "protocol", "ip", "parent", "1:", "prio", prio,
+					"u32", "match", "ip", "src", cidr, "flowid", "1:999").CombinedOutput(); fErr != nil {
+					return nil, fmt.Errorf("tc egress LAN bypass %s prio %d: %w (%s)", cidr, p, fErr, strings.TrimSpace(string(fOut)))
+				}
+			} else {
+				if fOut, fErr := exec.Command(tcBin, "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", prio,
+					"u32", "match", "ip", "dst", cidr, "action", "ok").CombinedOutput(); fErr != nil {
+					return nil, fmt.Errorf("tc ingress LAN bypass %s prio %d: %w (%s)", cidr, p, fErr, strings.TrimSpace(string(fOut)))
+				}
 			}
 		}
 	}
-	return prios
+	return prios, nil
 }
 
 func syncAllTCLANSubnetBypass(ifaces []string) {
@@ -419,17 +799,13 @@ func syncAllTCLANSubnetBypass(ifaces []string) {
 			continue
 		}
 		if ent.RootOwned {
-			if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "1:").Output(); err == nil && len(out) > 0 {
-				if prios := syncTCLANSubnetBypassOnIface(tcBin, ifc, "1:", true, string(out)); len(prios) > 0 {
-					_ = recordRootArtifacts(ifc, nil, prios)
-				}
+			if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "1:").Output(); err == nil {
+				_, _ = syncTCLANSubnetBypassOnIface(tcBin, ifc, "1:", true, string(out))
 			}
 		}
 		if ent.IngressOwned {
-			if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "ffff:").Output(); err == nil && len(out) > 0 {
-				if prios := syncTCLANSubnetBypassOnIface(tcBin, ifc, "ffff:", false, string(out)); len(prios) > 0 {
-					_ = recordIngressArtifacts(ifc, prios)
-				}
+			if out, err := exec.Command(tcBin, "filter", "show", "dev", ifc, "parent", "ffff:").Output(); err == nil {
+				_, _ = syncTCLANSubnetBypassOnIface(tcBin, ifc, "ffff:", false, string(out))
 			}
 		}
 	}
@@ -1211,6 +1587,11 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 					}
 				}
 				nextEnt.RootFilters = remFilters
+				if len(remFilters) == 0 {
+					nextEnt.IPRootFilter = nil
+					nextEnt.RootServicePrios = nil
+					nextEnt.RootLANBypass = nil
+				}
 
 				var remClasses []string
 				var defaultClass []string
@@ -1231,6 +1612,10 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 					}
 				}
 				nextEnt.RootClasses = remClasses
+				if len(remClasses) == 0 {
+					nextEnt.IPRootClass = nil
+					nextEnt.DefaultRootClass = ""
+				}
 
 				if ent.RootOwned && len(remFilters) == 0 && len(remClasses) == 0 {
 					cOut, cErr := runCleanupCmdCtx(ctx, "tc", "class", "show", "dev", ifc)
@@ -1268,6 +1653,11 @@ func CleanupAllContextOpts(ctx context.Context, ifaces []string, opts CleanupOpt
 					}
 				}
 				nextEnt.IngressFilters = remIFilters
+				if len(remIFilters) == 0 {
+					nextEnt.IPIngressFilter = nil
+					nextEnt.IngServicePrios = nil
+					nextEnt.IngLANBypass = nil
+				}
 
 				if ent.IngressOwned && len(remIFilters) == 0 {
 					fOut, fErr := runCleanupCmdCtx(ctx, "tc", "filter", "show", "dev", ifc, "parent", "ffff:")
